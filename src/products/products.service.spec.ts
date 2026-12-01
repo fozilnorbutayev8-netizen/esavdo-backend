@@ -1,0 +1,221 @@
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import type { DataSource, EntityManager } from 'typeorm';
+import { describe, expect, it, vi } from 'vitest';
+import { Category } from './categories/category.entity.js';
+import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../modules/sellers/seller-profile.entity.js';
+import { Product, ProductStatus } from './product.entity.js';
+import { ProductVariant } from './product-variant.entity.js';
+import { ProductsService } from './products.service.js';
+
+const seller = Object.assign(new SellerProfile(), {
+  id: 'seller-profile-1', userId: 'seller-user-1', approvalStatus: SellerApprovalStatus.APPROVED,
+  sellerStatus: SellerAccountStatus.ACTIVE, archivedAt: null, productLimit: 10,
+  productLimitUnlimited: false, variantLimit: 10, variantLimitUnlimited: false,
+});
+
+function fixture(options: { owner?: SellerProfile; product?: Product | null; failVariantSave?: boolean; realVariants?: number } = {}) {
+  const productValue = Object.assign(new Product(), {
+    id: 'product-1', sellerId: seller.id, categoryId: 'category-1',
+    seller, category: { id: 'category-1' }, name: 'Camera', description: null,
+    status: ProductStatus.DRAFT, createdAt: new Date(), updatedAt: new Date(),
+  });
+  const variantValue = Object.assign(new ProductVariant(), {
+    id: 'variant-1', product: productValue, name: 'Standart', sku: 'ESV-ABC',
+    priceUzs: 1000, stock: 2, isDefault: true, isArchived: false,
+    sellerWarehouseCode: null, manufacturerBarcode: null,
+  });
+  const sellerRepo = { findOne: vi.fn().mockResolvedValue(options.owner ?? seller) };
+  const categoryRepo = { findOneBy: vi.fn().mockResolvedValue({ id: 'category-1', isActive: true }) };
+  const productsRepo = {
+    count: vi.fn().mockResolvedValue(0),
+    findOne: vi.fn().mockResolvedValue(options.product === undefined ? productValue : options.product),
+    update: vi.fn().mockResolvedValue({ affected: 1 }),
+    create: vi.fn((values) => Object.assign(new Product(), values, { sellerId: seller.id, categoryId: 'category-1' })),
+    save: vi.fn(async (value) => Object.assign(value, { id: productValue.id, createdAt: productValue.createdAt, updatedAt: productValue.updatedAt })),
+  };
+  const variantsRepo = {
+    count: vi.fn().mockResolvedValue(options.realVariants ?? 0),
+    findOne: vi.fn().mockResolvedValue(variantValue),
+    create: vi.fn((values) => Object.assign(new ProductVariant(), values)),
+    save: vi.fn(async (value) => {
+      if (options.failVariantSave) throw new Error('variant insert failed');
+      return Object.assign(value, { id: variantValue.id });
+    }),
+    update: vi.fn().mockResolvedValue({ affected: 1 }),
+  };
+  const manager = {
+    getRepository: vi.fn((entity) => entity === SellerProfile ? sellerRepo
+      : entity === Category ? categoryRepo : entity === Product ? productsRepo : variantsRepo),
+  } as unknown as EntityManager;
+  const transaction = vi.fn(async (callback) => callback(manager));
+  const productAttributeValues = { validateRequired: vi.fn().mockResolvedValue(undefined) };
+  return {
+    service: new ProductsService(
+      { transaction } as unknown as DataSource,
+      productAttributeValues as never,
+    ),
+    transaction, manager, sellerRepo, categoryRepo, productsRepo, variantsRepo, productAttributeValues,
+    productValue, variantValue,
+  };
+}
+
+describe('ProductsService', () => {
+  it('creates the product and its Standart variant in one transaction', async () => {
+    const f = fixture();
+    const created = await f.service.createProduct('seller-user-1', {
+      categoryId: 'category-1', name: ' Camera ', priceUzs: 125000, stock: 3,
+    });
+    expect(f.transaction).toHaveBeenCalledOnce();
+    expect(f.productsRepo.save).toHaveBeenCalledOnce();
+    expect(f.variantsRepo.save).toHaveBeenCalledOnce();
+    expect(f.variantsRepo.create).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'Standart', isDefault: true, product: expect.any(Product), priceUzs: 125000,
+    }));
+    expect(created.status).toBe(ProductStatus.DRAFT);
+    expect(created.variants).toHaveLength(1);
+  });
+
+  it('rolls product creation back when default variant creation fails', async () => {
+    const f = fixture({ failVariantSave: true });
+    await expect(f.service.createProduct('seller-user-1', {
+      categoryId: 'category-1', name: 'Camera', priceUzs: 100,
+    })).rejects.toThrow('variant insert failed');
+    expect(f.transaction).toHaveBeenCalledOnce();
+    expect(f.productsRepo.save).toHaveBeenCalledOnce();
+  });
+
+  it('rejects non-owner access using a seller-scoped product lookup', async () => {
+    const f = fixture({ product: null });
+    await expect(f.service.addVariant('seller-user-2', 'product-1', {
+      name: 'Red', priceUzs: 1000,
+    })).rejects.toBeInstanceOf(NotFoundException);
+    expect(f.productsRepo.findOne).toHaveBeenCalledWith({
+      lock: { mode: 'pessimistic_write' },
+      where: { id: 'product-1', seller: { id: seller.id } },
+    });
+  });
+
+  it('requires an approved, active seller and applies configured capacity limits', async () => {
+    const rejectedSeller = Object.assign(new SellerProfile(), seller, { approvalStatus: SellerApprovalStatus.PENDING });
+    const f = fixture({ owner: rejectedSeller });
+    await expect(f.service.createProduct('seller-user-1', {
+      categoryId: 'category-1', name: 'Camera', priceUzs: 1,
+    })).rejects.toBeInstanceOf(ForbiddenException);
+    const limited = Object.assign(new SellerProfile(), seller, { productLimit: 0 });
+    const g = fixture({ owner: limited });
+    await expect(g.service.createProduct('seller-user-1', {
+      categoryId: 'category-1', name: 'Camera', priceUzs: 1,
+    })).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('only archives the default variant once a real variant exists', async () => {
+    const f = fixture({ realVariants: 0 });
+    await expect(f.service.archiveVariant('seller-user-1', 'product-1', 'variant-1'))
+      .rejects.toBeInstanceOf(ConflictException);
+    const g = fixture({ realVariants: 1 });
+    await expect(g.service.archiveVariant('seller-user-1', 'product-1', 'variant-1'))
+      .resolves.toEqual({ success: true });
+    expect(g.variantsRepo.update).toHaveBeenCalledWith(
+      { id: 'variant-1', product: { id: 'product-1' } }, { isArchived: true },
+    );
+  });
+
+  it('updates the seller warehouse code only through the owned product path', async () => {
+    const f = fixture();
+    await expect(f.service.updateWarehouseCode('seller-user-1', 'product-1', 'variant-1', {
+      sellerWarehouseCode: '  BIN-42  ',
+    })).resolves.toEqual({ id: 'variant-1', sellerWarehouseCode: 'BIN-42' });
+    expect(f.variantsRepo.findOne).toHaveBeenCalledWith({
+      where: { id: 'variant-1', product: { id: 'product-1', seller: { id: seller.id } } },
+    });
+  });
+
+  it('updates price, stock, and warehouse code on an approved product without changing product status', async () => {
+    const f = fixture();
+    f.productValue.status = ProductStatus.APPROVED;
+
+    await expect(f.service.updateVariantPrice('seller-user-1', 'product-1', 'variant-1', {
+      priceUzs: 250000,
+    })).resolves.toEqual({ id: 'variant-1', priceUzs: 250000 });
+    await expect(f.service.updateVariantStock('seller-user-1', 'product-1', 'variant-1', {
+      stock: 15,
+    })).resolves.toEqual({ id: 'variant-1', stock: 15 });
+    await expect(f.service.updateWarehouseCode('seller-user-1', 'product-1', 'variant-1', {
+      sellerWarehouseCode: '  WH-9  ',
+    })).resolves.toEqual({ id: 'variant-1', sellerWarehouseCode: 'WH-9' });
+    await expect(f.service.updateVariantOperations('seller-user-1', 'product-1', 'variant-1', {
+      priceUzs: 300000,
+      stock: 20,
+      sellerWarehouseCode: '  WH-10  ',
+    })).resolves.toEqual({
+      id: 'variant-1',
+      productId: 'product-1',
+      priceUzs: 300000,
+      stock: 20,
+      sellerWarehouseCode: 'WH-10',
+    });
+
+    expect(f.productsRepo.update).not.toHaveBeenCalled();
+    expect(f.productValue.status).toBe(ProductStatus.APPROVED);
+  });
+
+  it('rejects operational variant updates for disallowed states, archived variants, empty payloads, and non-owners', async () => {
+    const f = fixture();
+    await expect(f.service.updateVariantOperations('seller-user-1', 'product-1', 'variant-1', {}))
+      .rejects.toBeInstanceOf(BadRequestException);
+
+    for (const status of [ProductStatus.PENDING_REVIEW, ProductStatus.SUSPENDED, ProductStatus.ARCHIVED]) {
+      f.productValue.status = status;
+      await expect(f.service.updateVariantPrice('seller-user-1', 'product-1', 'variant-1', { priceUzs: 100 }))
+        .rejects.toBeInstanceOf(ConflictException);
+    }
+
+    f.productValue.status = ProductStatus.APPROVED;
+    f.variantValue.isArchived = true;
+    await expect(f.service.updateVariantStock('seller-user-1', 'product-1', 'variant-1', { stock: 5 }))
+      .rejects.toBeInstanceOf(ConflictException);
+
+    const foreign = fixture({ product: null });
+    await expect(foreign.service.updateVariantPrice('seller-user-2', 'product-1', 'variant-1', { priceUzs: 100 }))
+      .rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('only returns approved products from active sellers and categories publicly', async () => {
+    const publicVariant = Object.assign(new ProductVariant(), {
+      id: 'variant-1', productId: 'product-1', name: 'Standart', sku: 'ESV-1',
+      priceUzs: 100, stock: 1, sellerWarehouseCode: 'PRIVATE-BIN', isDefault: true, isArchived: false,
+    });
+    const publicProduct = Object.assign(new Product(), {
+      id: 'product-1', sellerId: seller.id, categoryId: 'category-1', name: 'Camera',
+      description: null, status: ProductStatus.APPROVED, variants: [publicVariant],
+    });
+    const builder = {
+      innerJoin: vi.fn().mockReturnThis(), leftJoinAndSelect: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(), andWhere: vi.fn().mockReturnThis(),
+      getOne: vi.fn().mockResolvedValue(publicProduct),
+    };
+    const service = new ProductsService({
+      getRepository: vi.fn().mockReturnValue({ createQueryBuilder: vi.fn().mockReturnValue(builder) }),
+    } as unknown as DataSource, { validateRequired: vi.fn() } as never);
+    const result = await service.findPublicProduct('product-1');
+    expect(builder.andWhere).toHaveBeenCalledWith('product.status = :productStatus', {
+      productStatus: ProductStatus.APPROVED,
+    });
+    expect(builder.andWhere).toHaveBeenCalledWith('seller.seller_status = :sellerStatus', {
+      sellerStatus: SellerAccountStatus.ACTIVE,
+    });
+    expect(result.variants[0]).not.toHaveProperty('sellerWarehouseCode');
+  });
+
+  it('validates product attributes inside the submission transaction', async () => {
+    const f = fixture();
+    await expect(f.service.submitForReview('seller-user-1', 'product-1'))
+      .resolves.toEqual({ id: 'product-1', status: ProductStatus.PENDING_REVIEW });
+    expect(f.productAttributeValues.validateRequired).toHaveBeenCalledWith(
+      'product-1', 'category-1', f.manager,
+    );
+    expect(f.productsRepo.update).toHaveBeenCalledWith(
+      { id: 'product-1', seller: { id: seller.id } }, { status: ProductStatus.PENDING_REVIEW },
+    );
+  });
+});
