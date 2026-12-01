@@ -5,6 +5,7 @@ import { UsersService } from '../users/users.service.js';
 import { AuthService } from './auth.service.js';
 import { JwtService } from '@nestjs/jwt';
 import { RolesService } from '../roles/roles.service.js';
+import { CurrentUserLoader } from './current-user-loader.service.js';
 
 describe('AuthController', () => {
   let controller: AuthController;
@@ -34,6 +35,10 @@ describe('AuthController', () => {
         {
           provide: JwtService,
           useValue: { verifyAsync: vi.fn() },
+        },
+        {
+          provide: CurrentUserLoader,
+          useValue: { loadActiveUser: vi.fn() },
         },
         {
           provide: RolesService,
