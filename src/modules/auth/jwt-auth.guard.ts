@@ -40,7 +40,7 @@ export class JwtAuthGuard implements CanActivate {
 
     let payload: unknown;
     try {
-      payload = await this.jwtService.verifyAsync<unknown>(token);
+      payload = await this.jwtService.verifyAsync<Record<string, unknown>>(token);
     } catch {
       throw new UnauthorizedException('Token yaroqsiz yoki muddati tugagan');
     }

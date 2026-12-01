@@ -6,6 +6,13 @@ import { UsersService } from '../users/users.service.js';
 import * as bcrypt from 'bcrypt';
 import { DUMMY_BCRYPT_HASH } from './dummy-password-hash.js';
 
+const compareMock = vi.hoisted(() => vi.fn());
+
+vi.mock('bcrypt', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('bcrypt')>()),
+  compare: compareMock,
+}));
+
 describe('AuthService', () => {
   let service: AuthService;
 
@@ -19,6 +26,7 @@ describe('AuthService', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    compareMock.mockResolvedValue(false);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -43,12 +51,11 @@ describe('AuthService', () => {
 
   it('compares an unknown user password against the dummy hash', async () => {
     mockUsersService.findByPhoneWithPassword.mockResolvedValue(null);
-    const compareSpy = vi.spyOn(bcrypt, 'compare');
 
     await expect(service.login('+998901234567', 'wrong-password')).rejects.toThrow(
       'Telefon raqami yoki parol noto‘g‘ri',
     );
-    expect(compareSpy).toHaveBeenCalledWith('wrong-password', DUMMY_BCRYPT_HASH);
+    expect(bcrypt.compare).toHaveBeenCalledWith('wrong-password', DUMMY_BCRYPT_HASH);
   });
 
   it('uses the same login error for an inactive user', async () => {
@@ -71,11 +78,10 @@ describe('AuthService', () => {
       passwordHash: null,
       isActive: true,
     });
-    const compareSpy = vi.spyOn(bcrypt, 'compare');
 
     await expect(service.login('+998901234567', 'wrong-password')).rejects.toThrow(
       'Telefon raqami yoki parol noto‘g‘ri',
     );
-    expect(compareSpy).toHaveBeenCalledWith('wrong-password', DUMMY_BCRYPT_HASH);
+    expect(bcrypt.compare).toHaveBeenCalledWith('wrong-password', DUMMY_BCRYPT_HASH);
   });
 });
