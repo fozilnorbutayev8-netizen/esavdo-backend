@@ -14,6 +14,10 @@ import type { Repository } from 'typeorm';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { JwtAuthGuard } from '../src/modules/auth/jwt-auth.guard.js';
+import {
+  createTestCurrentUserLoaderProvider,
+  TEST_SESSION_ID,
+} from './support/test-current-user-loader.js';
 import { RolesService } from '../src/modules/roles/roles.service.js';
 import { SellerAccessGuard } from '../src/modules/sellers/seller-access.guard.js';
 import { SellerProfile, SellerApprovalStatus } from '../src/modules/sellers/seller-profile.entity.js';
@@ -21,9 +25,12 @@ import { SellersController } from '../src/modules/sellers/sellers.controller.js'
 import { SellersService } from '../src/modules/sellers/sellers.service.js';
 
 const E2E_SECRET = 'sellers-profile-e2e-secret-of-sufficient-length';
-const SELLER_A = 'seller-a';
-const SELLER_B = 'seller-b';
-const BUYER_A = 'buyer-a';
+const SELLER_A = '00000000-0000-4000-8000-000000000011';
+const SELLER_B = '00000000-0000-4000-8000-000000000012';
+const BUYER_A = '00000000-0000-4000-8000-000000000013';
+const SELLER_PENDING = '00000000-0000-4000-8000-000000000014';
+const SELLER_APPROVED = '00000000-0000-4000-8000-000000000015';
+const SELLER_BLOCKED = '00000000-0000-4000-8000-000000000016';
 
 @Controller('test/seller-only')
 @UseGuards(JwtAuthGuard, SellerAccessGuard)
@@ -47,7 +54,7 @@ describe('SellerProfile application (e2e)', () => {
   let assignRole: ReturnType<typeof vi.fn>;
 
   const tokenFor = (userId: string): string =>
-    jwtService.sign({ sub: userId, phone: '+998901234567' });
+    jwtService.sign({ sub: userId, phone: '+998901234567', sid: TEST_SESSION_ID });
 
   const makeProfile = (userId: string, businessName: string): SellerProfile =>
     Object.assign(new SellerProfile(), {
@@ -100,18 +107,22 @@ describe('SellerProfile application (e2e)', () => {
       }),
     };
     userHasAnyRole = vi.fn(async (userId: string, roles: string[]) =>
-      [SELLER_A, SELLER_B, 'seller-pending', 'seller-approved', 'seller-blocked'].includes(
+      [SELLER_A, SELLER_B, SELLER_PENDING, SELLER_APPROVED, SELLER_BLOCKED].includes(
         userId,
       ) && roles.includes('seller'),
     );
     assignRole = vi.fn();
-    jwtService = new JwtService({ secret: E2E_SECRET });
+    jwtService = new JwtService({
+      secret: E2E_SECRET,
+      signOptions: { expiresIn: '1d' },
+    });
 
     const moduleRef = await Test.createTestingModule({
       controllers: [SellersController, SellerOnlyTestController],
       providers: [
         SellersService,
         JwtAuthGuard,
+        createTestCurrentUserLoaderProvider(),
         SellerAccessGuard,
         { provide: Reflector, useValue: new Reflector() },
         { provide: JwtService, useValue: jwtService },
@@ -240,32 +251,32 @@ describe('SellerProfile application (e2e)', () => {
   });
 
   it('blocks seller-only features for unapproved profiles', async () => {
-    profiles.push(makeProfile('seller-pending', 'Pending Shop'));
+    profiles.push(makeProfile(SELLER_PENDING, 'Pending Shop'));
 
     await request(app.getHttpServer())
       .get('/test/seller-only')
-      .set('Authorization', `Bearer ${tokenFor('seller-pending')}`)
+      .set('Authorization', `Bearer ${tokenFor(SELLER_PENDING)}`)
       .expect(403);
   });
 
   it('allows seller-only features only for an approved active profile', async () => {
-    const approved = makeProfile('seller-approved', 'Approved Shop');
+    const approved = makeProfile(SELLER_APPROVED, 'Approved Shop');
     approved.approvalStatus = SellerApprovalStatus.APPROVED;
     profiles.push(approved);
 
     await request(app.getHttpServer())
       .get('/test/seller-only')
-      .set('Authorization', `Bearer ${tokenFor('seller-approved')}`)
+      .set('Authorization', `Bearer ${tokenFor(SELLER_APPROVED)}`)
       .expect(200)
       .expect({ allowed: true });
 
-    const blocked = makeProfile('seller-blocked', 'Blocked Shop');
+    const blocked = makeProfile(SELLER_BLOCKED, 'Blocked Shop');
     blocked.approvalStatus = SellerApprovalStatus.APPROVED;
     blocked.sellerStatus = 'blocked' as SellerProfile['sellerStatus'];
     profiles.push(blocked);
     await request(app.getHttpServer())
       .get('/test/seller-only')
-      .set('Authorization', `Bearer ${tokenFor('seller-blocked')}`)
+      .set('Authorization', `Bearer ${tokenFor(SELLER_BLOCKED)}`)
       .expect(403);
   });
 });

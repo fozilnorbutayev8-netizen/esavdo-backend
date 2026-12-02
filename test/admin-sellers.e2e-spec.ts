@@ -8,6 +8,10 @@ import { JwtService } from '@nestjs/jwt';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { JwtAuthGuard } from '../src/modules/auth/jwt-auth.guard.js';
+import {
+  createTestCurrentUserLoaderProvider,
+  TEST_SESSION_ID,
+} from './support/test-current-user-loader.js';
 import { PermissionsGuard } from '../src/modules/roles/permissions.guard.js';
 import { RolesService } from '../src/modules/roles/roles.service.js';
 import { RolesGuard } from '../src/modules/roles/roles.guard.js';
@@ -30,7 +34,7 @@ describe('Admin seller applications (e2e)', () => {
   let userHasPermissions: ReturnType<typeof vi.fn>;
 
   const tokenFor = (userId: string): string =>
-    jwtService.sign({ sub: userId, phone: '+998901234567' });
+    jwtService.sign({ sub: userId, phone: '+998901234567', sid: TEST_SESSION_ID });
 
   beforeEach(async () => {
     list = vi.fn(async (query: { page: number; limit: number }) => ({
@@ -56,12 +60,16 @@ describe('Admin seller applications (e2e)', () => {
     userHasPermissions = vi.fn(async (userId: string, permissions: string[]) =>
       userId === ADMIN_ID && permissions.includes('sellers.applications.manage'),
     );
-    jwtService = new JwtService({ secret: E2E_SECRET });
+    jwtService = new JwtService({
+      secret: E2E_SECRET,
+      signOptions: { expiresIn: '1d' },
+    });
 
     const moduleRef = await Test.createTestingModule({
       controllers: [AdminSellersController],
       providers: [
         JwtAuthGuard,
+        createTestCurrentUserLoaderProvider(),
         RolesGuard,
         PermissionsGuard,
         { provide: Reflector, useValue: new Reflector() },

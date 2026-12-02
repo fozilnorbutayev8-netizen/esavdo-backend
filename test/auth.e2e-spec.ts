@@ -3,7 +3,7 @@ import { Test } from '@nestjs/testing';
 import { ValidationPipe, type INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import type { Repository } from 'typeorm';
+import { DataSource, type EntityManager, type Repository } from 'typeorm';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { AuthController } from '../src/modules/auth/auth.controller.js';
@@ -29,6 +29,12 @@ import { RolesController } from '../src/modules/roles/roles.controller.js';
 import { RolesGuard } from '../src/modules/roles/roles.guard.js';
 import { PermissionsGuard } from '../src/modules/roles/permissions.guard.js';
 import { Role } from '../src/modules/roles/role.entity.js';
+import { AuthSession } from '../src/modules/auth/sessions/auth-session.entity.js';
+import {
+  AuthSessionEvent,
+  AuthSessionEventType,
+} from '../src/modules/auth/sessions/auth-session-event.entity.js';
+import { AuthSessionsService } from '../src/modules/auth/sessions/auth-sessions.service.js';
 
 const TEST_JWT_SECRET = 'isolated-e2e-secret-with-sufficient-entropy';
 const TEST_OTP = 123456;
@@ -214,9 +220,47 @@ class InMemoryUserQueryBuilder {
 describe('Auth registration flow (e2e)', () => {
   let app: INestApplication<App>;
   let repository: InMemoryUsersRepository;
+  let sessionRecords: Map<string, AuthSession>;
+  let auditRecords: AuthSessionEvent[];
 
   beforeEach(async () => {
     repository = new InMemoryUsersRepository();
+    sessionRecords = new Map();
+    auditRecords = [];
+    const sessionRepository = {
+      create: vi.fn((values: Partial<AuthSession>) => values),
+      save: vi.fn(async (session: AuthSession) => {
+        sessionRecords.set(session.id, session);
+        return session;
+      }),
+    };
+    const dataSource = {
+      transaction: vi.fn(
+        async (work: (manager: EntityManager) => Promise<unknown>) =>
+          work({
+            getRepository: (entity: typeof AuthSession) => {
+              if (entity === AuthSession) return sessionRepository;
+              throw new Error('Unexpected test repository');
+            },
+            query: vi.fn(async (sql: string, parameters: unknown[]) => {
+              if (!sql.includes('INSERT INTO "auth_session_events"')) {
+                return undefined;
+              }
+              auditRecords.push({
+                eventType: parameters[0] as AuthSessionEventType,
+                actorUserId: parameters[1] as string,
+                targetUserId: parameters[2] as string,
+                sessionId: parameters[3] as string,
+                occurredAt: parameters[4] as Date,
+                affectedSessionCount: null,
+                outcome: 'succeeded',
+                reason: null,
+              } as AuthSessionEvent);
+              return undefined;
+            }),
+          } as unknown as EntityManager),
+      ),
+    };
     const userRoles = (userId: string) =>
       repository.users.find((user) => user.id === userId)?.roles ?? [];
     const rolesService = {
@@ -300,7 +344,29 @@ describe('Auth registration flow (e2e)', () => {
             }),
           },
         },
-        CurrentUserLoader,
+        {
+          provide: CurrentUserLoader,
+          useValue: {
+            loadActiveSessionUser: vi.fn(
+              async (userId: string, sessionId: string) => {
+                const session = sessionRecords.get(sessionId);
+                const user = repository.users.find(
+                  (item) => item.id === userId,
+                );
+                if (
+                  !session ||
+                  session.user.id !== userId ||
+                  session.revokedAt !== null ||
+                  session.expiresAt <= new Date() ||
+                  !user?.isActive
+                ) {
+                  return null;
+                }
+                return { sub: user.id, phone: user.phone, sid: session.id };
+              },
+            ),
+          },
+        },
         JwtAuthGuard,
         RolesGuard,
         PermissionsGuard,
@@ -308,6 +374,16 @@ describe('Auth registration flow (e2e)', () => {
           provide: RolesService,
           useValue: rolesService,
         },
+        {
+          provide: AuthSessionsService,
+          useValue: {
+            listActive: vi.fn().mockResolvedValue([]),
+            logoutCurrent: vi.fn().mockResolvedValue(undefined),
+            revokeOne: vi.fn().mockResolvedValue(undefined),
+            logoutAll: vi.fn().mockResolvedValue(undefined),
+          },
+        },
+        { provide: DataSource, useValue: dataSource },
         {
           provide: OTP_STORE,
           useValue: new InMemoryOtpStore(),
@@ -434,9 +510,25 @@ describe('Auth registration flow (e2e)', () => {
     expect(accessToken).toBeTruthy();
 
     const jwtService = new JwtService({ secret: TEST_JWT_SECRET });
-    await expect(jwtService.verifyAsync(accessToken)).resolves.toMatchObject({
+    const claims = await jwtService.verifyAsync(accessToken);
+    expect(claims).toMatchObject({
       sub: storedUser.id,
       phone: TEST_PHONE,
+    });
+    expect(claims.sid).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
+    expect(sessionRecords.get(claims.sid)).toMatchObject({
+      id: claims.sid,
+      user: { id: storedUser.id },
+    });
+    expect(auditRecords).toHaveLength(1);
+    expect(auditRecords[0]).toMatchObject({
+      eventType: AuthSessionEventType.LOGIN,
+      actorUserId: storedUser.id,
+      targetUserId: storedUser.id,
+      sessionId: claims.sid,
+      outcome: 'succeeded',
     });
 
     await request(app.getHttpServer()).get('/auth/me').expect(401);

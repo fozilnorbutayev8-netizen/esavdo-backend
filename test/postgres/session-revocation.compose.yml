@@ -1,0 +1,21 @@
+services:
+  session-revocation-postgres:
+    image: postgres:17
+    container_name: esavdo-session-revocation-pg-test
+    environment:
+      POSTGRES_DB: esavdo_session_test
+      POSTGRES_USER: session_test
+      POSTGRES_PASSWORD: session_test_only_password
+    ports:
+      - "127.0.0.1:55439:5432"
+    volumes:
+      - esavdo_session_revocation_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U session_test -d esavdo_session_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  esavdo_session_revocation_test_data:
+    name: esavdo_session_revocation_test_data

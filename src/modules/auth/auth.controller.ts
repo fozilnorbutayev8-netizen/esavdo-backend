@@ -6,11 +6,15 @@ import {
   HttpCode,
   HttpStatus,
   Get,
+  Delete,
+  Headers,
+  Param,
   Req,
   UseGuards,
   UnauthorizedException,
   HttpException,
   Res,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import type { Response } from 'express';
 
@@ -22,6 +26,7 @@ import { JwtAuthGuard } from './jwt-auth.guard.js';
 import type { AuthenticatedRequest } from './jwt-auth.guard.js';
 import { RolesService } from '../roles/roles.service.js';
 import { LoginRateLimiter } from './login-rate-limit/login-rate-limiter.service.js';
+import { AuthSessionsService } from './sessions/auth-sessions.service.js';
 
 @Controller('auth')
 export class AuthController {
@@ -30,6 +35,7 @@ export class AuthController {
     private readonly authService: AuthService,
     private readonly rolesService: RolesService,
     private readonly loginRateLimiter: LoginRateLimiter,
+    private readonly authSessionsService: AuthSessionsService,
   ) {}
 
   // Parol o‘rnatish
@@ -53,6 +59,7 @@ export class AuthController {
   async login(
     @Body() body: LoginDto,
     @Res({ passthrough: true }) response: Response,
+    @Headers('user-agent') userAgent?: string,
   ) {
     const decision = await this.loginRateLimiter.consumePhone(body.phone);
     if (!decision.allowed) {
@@ -63,7 +70,7 @@ export class AuthController {
       );
     }
 
-    return this.authService.login(body.phone, body.password);
+    return this.authService.login(body.phone, body.password, userAgent);
   }
 
   @Get('me')
@@ -83,5 +90,41 @@ export class AuthController {
       isActive: user.isActive,
       roles: await this.rolesService.getRoleKeysForUser(user.id),
     };
+  }
+
+  @Get('sessions')
+  @UseGuards(JwtAuthGuard)
+  async getSessions(@Req() request: AuthenticatedRequest) {
+    return this.authSessionsService.listActive(
+      request.user.sub,
+      request.user.sid,
+    );
+  }
+
+  @Post('logout')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(JwtAuthGuard)
+  async logout(@Req() request: AuthenticatedRequest): Promise<void> {
+    await this.authSessionsService.logoutCurrent(
+      request.user.sub,
+      request.user.sid,
+    );
+  }
+
+  @Delete('sessions/:sessionId')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(JwtAuthGuard)
+  async revokeSession(
+    @Req() request: AuthenticatedRequest,
+    @Param('sessionId', new ParseUUIDPipe()) sessionId: string,
+  ): Promise<void> {
+    await this.authSessionsService.revokeOne(request.user.sub, sessionId);
+  }
+
+  @Delete('sessions')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(JwtAuthGuard)
+  async logoutAll(@Req() request: AuthenticatedRequest): Promise<void> {
+    await this.authSessionsService.logoutAll(request.user.sub);
   }
 }

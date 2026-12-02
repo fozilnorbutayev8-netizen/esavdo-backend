@@ -8,11 +8,13 @@ import {
   Index,
   JoinTable,
   ManyToMany,
+  OneToMany,
   OneToOne,
 } from 'typeorm';
 import type { Relation } from 'typeorm';
 import { Role } from '../roles/role.entity.js';
 import { SellerProfile } from '../sellers/seller-profile.entity.js';
+import { AuthSession } from '../auth/sessions/auth-session.entity.js';
 
 @Entity('users')
 export class User {
@@ -66,4 +68,7 @@ export class User {
 
   @OneToOne(() => SellerProfile, (sellerProfile) => sellerProfile.user)
   sellerProfile: Relation<SellerProfile> | null;
+
+  @OneToMany(() => AuthSession, (session) => session.user)
+  authSessions: Relation<AuthSession[]>;
 }

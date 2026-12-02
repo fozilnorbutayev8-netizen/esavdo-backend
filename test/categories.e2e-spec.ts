@@ -5,6 +5,10 @@ import { JwtService } from '@nestjs/jwt';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { JwtAuthGuard } from '../src/modules/auth/jwt-auth.guard.js';
+import {
+  createTestCurrentUserLoaderProvider,
+  TEST_SESSION_ID,
+} from './support/test-current-user-loader.js';
 import { PermissionsGuard } from '../src/modules/roles/permissions.guard.js';
 import { RolesService } from '../src/modules/roles/roles.service.js';
 import { RolesGuard } from '../src/modules/roles/roles.guard.js';
@@ -35,11 +39,14 @@ describe('Categories admin API (e2e)', () => {
   let categories: Array<Record<string, unknown>>;
 
   const tokenFor = (userId: string): string =>
-    jwtService.sign({ sub: userId, phone: '+998901234567' });
+    jwtService.sign({ sub: userId, phone: '+998901234567', sid: TEST_SESSION_ID });
 
   beforeEach(async () => {
     categories = [];
-    jwtService = new JwtService({ secret: E2E_SECRET });
+    jwtService = new JwtService({
+      secret: E2E_SECRET,
+      signOptions: { expiresIn: '1d' },
+    });
     userHasAnyRole = vi.fn(async (userId: string, roles: string[]) =>
       userId === ADMIN_ID && roles.includes('admin'),
     );
@@ -115,6 +122,7 @@ describe('Categories admin API (e2e)', () => {
       controllers: [CategoriesController, CategoriesPublicController, CategoryAttributesPublicController],
       providers: [
         JwtAuthGuard,
+        createTestCurrentUserLoaderProvider(),
         RolesGuard,
         PermissionsGuard,
         { provide: Reflector, useValue: new Reflector() },

@@ -6,6 +6,10 @@ import { DataSource, type EntityManager } from 'typeorm';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { JwtAuthGuard } from '../src/modules/auth/jwt-auth.guard.js';
+import {
+  createTestCurrentUserLoaderProvider,
+  TEST_SESSION_ID,
+} from './support/test-current-user-loader.js';
 import { RolesService } from '../src/modules/roles/roles.service.js';
 import { RolesGuard } from '../src/modules/roles/roles.guard.js';
 import { PermissionsGuard } from '../src/modules/roles/permissions.guard.js';
@@ -60,10 +64,10 @@ describe('Products seller API (e2e)', () => {
     attributes: Array<{ attributeDefinitionId: string; value: unknown }>;
   };
 
-  const auth = (userId: string) => `Bearer ${jwt.sign({ sub: userId, phone: '+998901234567' })}`;
+  const auth = (userId: string) => `Bearer ${jwt.sign({ sub: userId, phone: '+998901234567', sid: TEST_SESSION_ID })}`;
 
   beforeEach(async () => {
-    jwt = new JwtService({ secret: SECRET });
+    jwt = new JwtService({ secret: SECRET, signOptions: { expiresIn: '1d' } });
     revisionStatus = 'pending_review';
     revisionCount = 0;
     publicProduct = {
@@ -137,6 +141,7 @@ describe('Products seller API (e2e)', () => {
         ProductRevisionModerationController, ProductsPublicController],
       providers: [
         JwtAuthGuard,
+        createTestCurrentUserLoaderProvider(),
         SellerAccessGuard,
         RolesGuard,
         PermissionsGuard,
@@ -395,10 +400,10 @@ describe('ProductRevision variant limit (e2e)', () => {
   let variantLimit: number;
   let hasPendingRevision: boolean;
 
-  const auth = (userId: string) => `Bearer ${jwt.sign({ sub: userId, phone: '+998901234567' })}`;
+  const auth = (userId: string) => `Bearer ${jwt.sign({ sub: userId, phone: '+998901234567', sid: TEST_SESSION_ID })}`;
 
   beforeEach(async () => {
-    jwt = new JwtService({ secret: SECRET });
+    jwt = new JwtService({ secret: SECRET, signOptions: { expiresIn: '1d' } });
     variantLimit = 2;
     hasPendingRevision = false;
 
@@ -475,6 +480,7 @@ describe('ProductRevision variant limit (e2e)', () => {
       controllers: [ProductRevisionsController],
       providers: [
         JwtAuthGuard,
+        createTestCurrentUserLoaderProvider(),
         SellerAccessGuard,
         ProductRevisionsService,
         { provide: Reflector, useValue: new Reflector() },
@@ -563,10 +569,10 @@ describe('ProductVariant operational updates without revision (e2e)', () => {
   let variantRecord: ProductVariant;
   let stagedRevision: { id: string; productId: string; snapshot: Record<string, unknown>; status: ProductRevisionStatus } | null;
 
-  const auth = (userId: string) => `Bearer ${jwt.sign({ sub: userId, phone: '+998901234567' })}`;
+  const auth = (userId: string) => `Bearer ${jwt.sign({ sub: userId, phone: '+998901234567', sid: TEST_SESSION_ID })}`;
 
   beforeEach(async () => {
-    jwt = new JwtService({ secret: SECRET });
+    jwt = new JwtService({ secret: SECRET, signOptions: { expiresIn: '1d' } });
     sellerProfile = Object.assign(new SellerProfile(), {
       id: 'seller-profile-1',
       userId: SELLER_ID,
@@ -788,6 +794,7 @@ describe('ProductVariant operational updates without revision (e2e)', () => {
       controllers: [ProductsController, ProductsPublicController, ProductRevisionsController, ProductRevisionModerationController],
       providers: [
         JwtAuthGuard,
+        createTestCurrentUserLoaderProvider(),
         SellerAccessGuard,
         RolesGuard,
         PermissionsGuard,

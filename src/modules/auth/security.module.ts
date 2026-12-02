@@ -3,6 +3,8 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtModule, type JwtModuleOptions } from '@nestjs/jwt';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { User } from '../users/user.entity.js';
+import { AuthSession } from './sessions/auth-session.entity.js';
+import { AuthSessionEvent } from './sessions/auth-session-event.entity.js';
 import { CurrentUserLoader } from './current-user-loader.service.js';
 import { JwtAuthGuard } from './jwt-auth.guard.js';
 
@@ -22,7 +24,7 @@ export function createJwtModuleOptions(secret: string | undefined): JwtModuleOpt
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([User]),
+    TypeOrmModule.forFeature([User, AuthSession, AuthSessionEvent]),
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],

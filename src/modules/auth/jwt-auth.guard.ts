@@ -7,8 +7,8 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type { Request } from 'express';
-import type { User } from '../users/user.entity.js';
 import { CurrentUserLoader } from './current-user-loader.service.js';
+import type { AuthenticatedPrincipal } from './current-user-loader.service.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -17,6 +17,7 @@ export interface AuthenticatedRequest extends Request {
   user: {
     sub: string;
     phone: string;
+    sid: string;
   };
 }
 
@@ -49,28 +50,43 @@ export class JwtAuthGuard implements CanActivate {
       payload !== null && typeof payload === 'object'
         ? (payload as { sub?: unknown }).sub
         : undefined;
+    const sessionId =
+      payload !== null && typeof payload === 'object'
+        ? (payload as { sid?: unknown }).sid
+        : undefined;
+    const expiration =
+      payload !== null && typeof payload === 'object'
+        ? (payload as { exp?: unknown }).exp
+        : undefined;
 
-    if (typeof subject !== 'string' || !UUID_PATTERN.test(subject)) {
+    if (
+      typeof subject !== 'string' ||
+      !UUID_PATTERN.test(subject) ||
+      typeof sessionId !== 'string' ||
+      !UUID_PATTERN.test(sessionId) ||
+      typeof expiration !== 'number' ||
+      !Number.isFinite(expiration)
+    ) {
       throw new UnauthorizedException('Token yaroqsiz');
     }
 
-    let user: User | null;
+    let principal: AuthenticatedPrincipal | null;
     try {
-      user = await this.currentUserLoader.loadActiveUser(subject);
+      principal = await this.currentUserLoader.loadActiveSessionUser(
+        subject,
+        sessionId,
+      );
     } catch {
       throw new InternalServerErrorException(
         'Autentifikatsiya xizmati vaqtincha mavjud emas',
       );
     }
 
-    if (!user) {
+    if (!principal) {
       throw new UnauthorizedException('Token yaroqsiz yoki muddati tugagan');
     }
 
-    request.user = {
-      sub: user.id,
-      phone: user.phone,
-    };
+    request.user = principal;
 
     return true;
   }
