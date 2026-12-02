@@ -1,7 +1,6 @@
-import { Controller, Get, Headers, Param, ParseUUIDPipe, Query } from '@nestjs/common';
+import { Controller, Get, Headers, Param, ParseUUIDPipe } from '@nestjs/common';
 import { negotiateCategoryLocale } from './category-locale-negotiator.js';
 import { CategoriesService } from './categories.service.js';
-import { CategoryQueryDto } from './dto/category-query.dto.js';
 
 @Controller('categories')
 export class CategoriesPublicController {
@@ -10,10 +9,9 @@ export class CategoriesPublicController {
   @Get()
   list(
     @Headers('accept-language') acceptLanguage: string | undefined,
-    @Query() query: CategoryQueryDto,
   ) {
     const locale = negotiateCategoryLocale(acceptLanguage);
-    return this.categoriesService.listTree(query.active, locale);
+    return this.categoriesService.listPublicTree(locale);
   }
 
   @Get(':id')
@@ -22,6 +20,6 @@ export class CategoriesPublicController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     const locale = negotiateCategoryLocale(acceptLanguage);
-    return this.categoriesService.getById(id, locale);
+    return this.categoriesService.getPublicById(id, locale);
   }
 }

@@ -77,12 +77,32 @@ export class CategoriesService {
     return locale ? tree.map((category) => this.localizeCategory(category, locale)) : tree;
   }
 
+  async listPublicTree(locale?: CategoryLocale): Promise<Category[]> {
+    const categories = await this.dataSource.getRepository(Category).find({
+      where: { isActive: true },
+      relations: { translations: true, parent: true },
+      order: { sortOrder: 'ASC', createdAt: 'ASC' },
+    });
+    const tree = this.buildPublicTree(categories);
+    return locale ? tree.map((category) => this.localizeCategory(category, locale)) : tree;
+  }
+
   async getById(id: string, locale?: CategoryLocale): Promise<Category> {
     const category = await this.dataSource.getRepository(Category).findOne({
       where: { id },
       relations: { translations: true, parent: true },
     });
     if (!category) throw new NotFoundException('Kategoriya topilmadi');
+    return locale ? this.localizeCategory(category, locale) : category;
+  }
+
+  async getPublicById(id: string, locale?: CategoryLocale): Promise<Category> {
+    const category = await this.dataSource.getRepository(Category).findOne({
+      where: { id, isActive: true },
+      relations: { translations: true, parent: true },
+    });
+    if (!category) throw new NotFoundException('Kategoriya topilmadi');
+    if (category.parent && !category.parent.isActive) category.parent = null;
     return locale ? this.localizeCategory(category, locale) : category;
   }
 
@@ -178,6 +198,27 @@ export class CategoriesService {
       } else {
         roots.push(category);
       }
+    }
+    return roots;
+  }
+
+  private buildPublicTree(categories: Category[]): Category[] {
+    const byId = new Map(
+      categories.map((category) => {
+        category.children = [];
+        return [category.id, category] as const;
+      }),
+    );
+    const roots: Category[] = [];
+    for (const category of byId.values()) {
+      if (!category.parentId) {
+        roots.push(category);
+        continue;
+      }
+
+      // If an active category's parent is absent from the active result set,
+      // omit the whole branch instead of promoting it to a public root.
+      byId.get(category.parentId)?.children.push(category);
     }
     return roots;
   }

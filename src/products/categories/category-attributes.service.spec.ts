@@ -1,3 +1,4 @@
+import { NotFoundException } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
 import { describe, expect, it, vi } from 'vitest';
 import { CategoryAttributesService } from './category-attributes.service.js';
@@ -29,6 +30,35 @@ describe('CategoryAttributesService', () => {
     const service = new CategoryAttributesService({ query } as unknown as DataSource);
     await expect(service.listEffective('leaf')).resolves.toEqual([]);
     await expect(service.listEffective('leaf')).resolves.toMatchObject([{ isVisible: false }]);
+  });
+
+  it('returns public attributes for active categories using the active-only anchor', async () => {
+    const query = vi.fn().mockResolvedValue([row('active-category', 0)]);
+    const service = new CategoryAttributesService({ query } as unknown as DataSource);
+
+    await expect(service.listPublicEffective('active-category', 'en'))
+      .resolves.toMatchObject([{ key: 'color' }]);
+    expect(String(query.mock.calls[0]?.[0])).toContain(
+      'WHERE id = $1 AND is_active = true',
+    );
+    expect(String(query.mock.calls[0]?.[0])).toContain(
+      'WHERE parent.is_active = true',
+    );
+    expect(query.mock.calls[0]?.[1]).toEqual(['active-category', 'en']);
+  });
+
+  it.each([
+    ['inactive/archived', []],
+    ['missing', []],
+  ])('returns 404 instead of attributes for a %s category', async (_label, rows) => {
+    const query = vi.fn().mockResolvedValueOnce(rows).mockResolvedValueOnce([]);
+    const service = new CategoryAttributesService({ query } as unknown as DataSource);
+
+    await expect(service.listPublicEffective('hidden-category'))
+      .rejects.toBeInstanceOf(NotFoundException);
+    expect(String(query.mock.calls[1]?.[0])).toContain(
+      'WHERE id = $1 AND is_active = true',
+    );
   });
 
   it('resets an explicit override to null and preserves existing values on duplicate attachment', async () => {

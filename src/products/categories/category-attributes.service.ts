@@ -47,6 +47,16 @@ export class CategoryAttributesService {
     return attributes.filter((item) => item.isHidden !== true);
   }
 
+  async listPublicEffective(categoryId: string, locale = 'uz-Latn') {
+    const attributes = await this.resolveEffective(
+      categoryId,
+      locale,
+      undefined,
+      true,
+    );
+    return attributes.filter((item) => item.isHidden !== true);
+  }
+
   async listEffectiveIncludingHidden(
     categoryId: string,
     manager?: EntityManager,
@@ -58,14 +68,22 @@ export class CategoryAttributesService {
     categoryId: string,
     locale: string,
     manager?: EntityManager,
+    requireActiveCategory = false,
   ): Promise<EffectiveCategoryAttribute[]> {
     const query = manager ? manager.query.bind(manager) : this.dataSource.query.bind(this.dataSource);
+    const categoryPredicate = requireActiveCategory
+      ? 'WHERE id = $1 AND is_active = true'
+      : 'WHERE id = $1';
+    const parentPredicate = requireActiveCategory
+      ? 'WHERE parent.is_active = true'
+      : '';
     const rows = (await query(
       `WITH RECURSIVE category_chain AS (
-         SELECT id, parent_id, 0 AS depth FROM categories WHERE id = $1
+         SELECT id, parent_id, 0 AS depth FROM categories ${categoryPredicate}
          UNION ALL
          SELECT parent.id, parent.parent_id, child.depth + 1
          FROM categories parent JOIN category_chain child ON child.parent_id = parent.id
+         ${parentPredicate}
        )
        SELECT chain.category_id, chain.depth, definition.id AS attribute_definition_id,
          definition.key, definition.type, definition.number_format, definition.unit,
@@ -80,7 +98,10 @@ export class CategoryAttributesService {
       [categoryId, locale],
     )) as ChainRow[];
     if (!rows.length) {
-      const category = await query('SELECT id FROM categories WHERE id = $1', [categoryId]);
+      const category = await query(
+        `SELECT id FROM categories ${categoryPredicate}`,
+        [categoryId],
+      );
       if (!category.length) throw new NotFoundException('Kategoriya topilmadi');
     }
 

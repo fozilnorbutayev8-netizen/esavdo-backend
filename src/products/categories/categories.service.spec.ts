@@ -92,6 +92,85 @@ describe('CategoriesService', () => {
     expect(result[0]?.children).toEqual([child]);
   });
 
+  it('returns only active categories in the public tree and omits branches below inactive parents', async () => {
+    const activeRoot = {
+      id: 'active-root', parentId: null, isActive: true, sortOrder: 1,
+    } as Category;
+    const activeChildOfInactiveParent = {
+      id: 'active-child', parentId: 'inactive-parent', isActive: true, sortOrder: 1,
+    } as Category;
+    const activeGrandchild = {
+      id: 'active-grandchild', parentId: 'active-child', isActive: true, sortOrder: 1,
+    } as Category;
+    const find = vi.fn().mockResolvedValue([
+      activeRoot,
+      activeChildOfInactiveParent,
+      activeGrandchild,
+    ]);
+    const service = new CategoriesService({
+      getRepository: vi.fn().mockReturnValue({ find }),
+    } as unknown as DataSource);
+
+    const result = await service.listPublicTree();
+
+    expect(find).toHaveBeenCalledWith({
+      where: { isActive: true },
+      relations: { translations: true, parent: true },
+      order: { sortOrder: 'ASC', createdAt: 'ASC' },
+    });
+    expect(result.map(({ id }) => id)).toEqual(['active-root']);
+    expect(result[0]?.children).toEqual([]);
+  });
+
+  it('returns an active category through the public detail lookup', async () => {
+    const category = {
+      id: 'active-category',
+      isActive: true,
+      parent: { id: 'active-parent', isActive: true },
+    } as Category;
+    const findOne = vi.fn().mockResolvedValue(category);
+    const service = new CategoriesService({
+      getRepository: vi.fn().mockReturnValue({ findOne }),
+    } as unknown as DataSource);
+
+    await expect(service.getPublicById('active-category')).resolves.toBe(category);
+    expect(findOne).toHaveBeenCalledWith({
+      where: { id: 'active-category', isActive: true },
+      relations: { translations: true, parent: true },
+    });
+    expect(category.parent?.id).toBe('active-parent');
+  });
+
+  it('does not include an inactive parent in active public category detail', async () => {
+    const category = {
+      id: 'active-child',
+      isActive: true,
+      parent: { id: 'inactive-parent', isActive: false },
+    } as Category;
+    const service = new CategoriesService({
+      getRepository: vi.fn().mockReturnValue({
+        findOne: vi.fn().mockResolvedValue(category),
+      }),
+    } as unknown as DataSource);
+
+    await expect(service.getPublicById('active-child')).resolves.toBe(category);
+    expect(category.parent).toBeNull();
+  });
+
+  it.each([
+    ['inactive/archived', null],
+    ['missing', null],
+  ])('returns 404 for a %s public category detail', async (_label, category) => {
+    const findOne = vi.fn().mockResolvedValue(category);
+    const service = new CategoriesService({
+      getRepository: vi.fn().mockReturnValue({ findOne }),
+    } as unknown as DataSource);
+
+    await expect(service.getPublicById('hidden-category')).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+  });
+
   it('requires all four translations when updating a category', async () => {
     const transaction = vi.fn();
     const service = new CategoriesService({ transaction } as unknown as DataSource);

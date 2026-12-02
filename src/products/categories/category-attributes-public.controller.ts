@@ -11,6 +11,9 @@ export class CategoryAttributesPublicController {
     @Param('id', ParseUUIDPipe) id: string,
     @Headers('accept-language') acceptLanguage?: string,
   ) {
-    return this.categoryAttributesService.listEffective(id, negotiateCategoryLocale(acceptLanguage));
+    return this.categoryAttributesService.listPublicEffective(
+      id,
+      negotiateCategoryLocale(acceptLanguage),
+    );
   }
 }
