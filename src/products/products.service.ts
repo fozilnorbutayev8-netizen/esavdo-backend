@@ -14,6 +14,36 @@ import { UpdateVariantWarehouseCodeDto } from './dto/update-variant-warehouse-co
 import { Product, ProductStatus } from './product.entity.js';
 import { ProductVariant } from './product-variant.entity.js';
 import { ProductAttributeValuesService } from './product-attribute-values.service.js';
+import {
+  ListProductsQueryDto,
+  PublicProductSort,
+} from './dto/list-products-query.dto.js';
+
+export interface PublicProductListItem {
+  id: string;
+  sellerId: string;
+  categoryId: string;
+  name: string;
+  description: string | null;
+  createdAt: Date;
+  priceFromUzs: number;
+  priceToUzs: number;
+  inStock: boolean;
+}
+
+export interface PublicProductListResponse {
+  data: PublicProductListItem[];
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+interface PublicProductListRow extends Omit<PublicProductListItem, 'priceFromUzs' | 'priceToUzs' | 'inStock'> {
+  priceFromUzs: number | string;
+  priceToUzs: number | string;
+  inStock: boolean | string;
+}
 
 @Injectable()
 export class ProductsService {
@@ -192,6 +222,114 @@ export class ProductsService {
     if (!product) throw new NotFoundException('Mahsulot topilmadi');
     product.variants = product.variants.filter((variant) => !variant.isArchived);
     return this.toProductResponse(product, product.variants, false);
+  }
+
+  async listPublicProducts(
+    query: ListProductsQueryDto,
+  ): Promise<PublicProductListResponse> {
+    const repository = this.dataSource.getRepository(Product);
+    const baseQuery = repository
+      .createQueryBuilder('product')
+      .innerJoin('product.seller', 'seller')
+      .innerJoin('product.category', 'category')
+      .innerJoin('product.variants', 'variant', 'variant.isArchived = false')
+      .where('product.status = :productStatus', {
+        productStatus: ProductStatus.APPROVED,
+      })
+      .andWhere('seller.approvalStatus = :sellerApprovalStatus', {
+        sellerApprovalStatus: SellerApprovalStatus.APPROVED,
+      })
+      .andWhere('seller.sellerStatus = :sellerStatus', {
+        sellerStatus: SellerAccountStatus.ACTIVE,
+      })
+      .andWhere('seller.archivedAt IS NULL')
+      .andWhere('category.isActive = true');
+
+    if (query.search) {
+      const escapedSearch = query.search.replace(/[\\%_]/g, '\\$&');
+      baseQuery.andWhere("product.name ILIKE :search ESCAPE E'\\\\'", {
+        search: `%${escapedSearch}%`,
+      });
+    }
+    if (query.categoryId) {
+      baseQuery.andWhere('category.id = :categoryId', {
+        categoryId: query.categoryId,
+      });
+    }
+    if (query.sellerId) {
+      baseQuery.andWhere('seller.id = :sellerId', { sellerId: query.sellerId });
+    }
+
+    const minimumActiveVariantPrice = `(
+      SELECT MIN(filter_variant.price_uzs)
+      FROM product_variants filter_variant
+      WHERE filter_variant.product_id = product.id
+        AND filter_variant.is_archived = false
+    )`;
+    if (query.minPriceUzs !== undefined) {
+      baseQuery.andWhere(`${minimumActiveVariantPrice} >= :minPriceUzs`, {
+        minPriceUzs: query.minPriceUzs,
+      });
+    }
+    if (query.maxPriceUzs !== undefined) {
+      baseQuery.andWhere(`${minimumActiveVariantPrice} <= :maxPriceUzs`, {
+        maxPriceUzs: query.maxPriceUzs,
+      });
+    }
+
+    const dataQuery = baseQuery
+      .clone()
+      .select('product.id', 'id')
+      .addSelect('seller.id', 'sellerId')
+      .addSelect('category.id', 'categoryId')
+      .addSelect('product.name', 'name')
+      .addSelect('product.description', 'description')
+      .addSelect('product.createdAt', 'createdAt')
+      .addSelect('MIN(variant.priceUzs)', 'priceFromUzs')
+      .addSelect('MAX(variant.priceUzs)', 'priceToUzs')
+      .addSelect('BOOL_OR(variant.stock > 0)', 'inStock')
+      .groupBy('product.id')
+      .addGroupBy('seller.id')
+      .addGroupBy('category.id');
+
+    switch (query.sort ?? PublicProductSort.NEWEST) {
+      case PublicProductSort.PRICE_ASC:
+        dataQuery.orderBy('MIN(variant.priceUzs)', 'ASC');
+        break;
+      case PublicProductSort.PRICE_DESC:
+        dataQuery.orderBy('MIN(variant.priceUzs)', 'DESC');
+        break;
+      default:
+        dataQuery.orderBy('product.createdAt', 'DESC');
+        break;
+    }
+    dataQuery.addOrderBy('product.id', 'ASC');
+
+    const [rows, total] = await Promise.all([
+      dataQuery
+        .skip(((query.page ?? 1) - 1) * (query.limit ?? 20))
+        .take(query.limit ?? 20)
+        .getRawMany<PublicProductListRow>(),
+      baseQuery.clone().getCount(),
+    ]);
+
+    return {
+      data: rows.map((row) => ({
+        id: row.id,
+        sellerId: row.sellerId,
+        categoryId: row.categoryId,
+        name: row.name,
+        description: row.description,
+        createdAt: row.createdAt,
+        priceFromUzs: Number(row.priceFromUzs),
+        priceToUzs: Number(row.priceToUzs),
+        inStock: row.inStock === true || row.inStock === 'true',
+      })),
+      page: query.page ?? 1,
+      limit: query.limit ?? 20,
+      total,
+      totalPages: Math.ceil(total / (query.limit ?? 20)),
+    };
   }
 
   private async getWritableSeller(manager: EntityManager, userId: string): Promise<SellerProfile> {
