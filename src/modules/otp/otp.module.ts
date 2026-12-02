@@ -48,6 +48,6 @@ import { RedisOtpStore } from './redis-otp.store.js';
     },
     OtpService,
   ],
-  exports: [OtpService],
+  exports: [OtpService, RedisConnection],
 })
 export class OtpModule {}

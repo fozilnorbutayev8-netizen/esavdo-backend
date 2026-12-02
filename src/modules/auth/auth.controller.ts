@@ -9,7 +9,10 @@ import {
   Req,
   UseGuards,
   UnauthorizedException,
+  HttpException,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 
 import { UsersService } from '../users/users.service.js';
 import { LoginDto } from '../users/dto/login.dto.js';
@@ -18,6 +21,7 @@ import { SetPasswordDto } from './dto/set-password.dto.js';
 import { JwtAuthGuard } from './jwt-auth.guard.js';
 import type { AuthenticatedRequest } from './jwt-auth.guard.js';
 import { RolesService } from '../roles/roles.service.js';
+import { LoginRateLimiter } from './login-rate-limit/login-rate-limiter.service.js';
 
 @Controller('auth')
 export class AuthController {
@@ -25,6 +29,7 @@ export class AuthController {
     private readonly usersService: UsersService,
     private readonly authService: AuthService,
     private readonly rolesService: RolesService,
+    private readonly loginRateLimiter: LoginRateLimiter,
   ) {}
 
   // Parol o‘rnatish
@@ -45,7 +50,19 @@ export class AuthController {
   // Telefon va parol orqali tizimga kirish
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  async login(@Body() body: LoginDto) {
+  async login(
+    @Body() body: LoginDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const decision = await this.loginRateLimiter.consumePhone(body.phone);
+    if (!decision.allowed) {
+      response.setHeader('Retry-After', String(decision.retryAfterSeconds));
+      throw new HttpException(
+        'Kirish urinishlari limiti oshdi. Keyinroq urinib ko‘ring.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
     return this.authService.login(body.phone, body.password);
   }
 

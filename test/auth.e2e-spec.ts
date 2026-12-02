@@ -8,6 +8,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { AuthController } from '../src/modules/auth/auth.controller.js';
 import { AuthService } from '../src/modules/auth/auth.service.js';
+import { LoginRateLimiter } from '../src/modules/auth/login-rate-limit/login-rate-limiter.service.js';
 import { JwtAuthGuard } from '../src/modules/auth/jwt-auth.guard.js';
 import { CurrentUserLoader } from '../src/modules/auth/current-user-loader.service.js';
 import { OTP_CODE_GENERATOR, OtpService } from '../src/modules/otp/otp.service.js';
@@ -290,6 +291,15 @@ describe('Auth registration flow (e2e)', () => {
         UsersService,
         OtpService,
         AuthService,
+        {
+          provide: LoginRateLimiter,
+          useValue: {
+            consumePhone: vi.fn().mockResolvedValue({
+              allowed: true,
+              retryAfterSeconds: 0,
+            }),
+          },
+        },
         CurrentUserLoader,
         JwtAuthGuard,
         RolesGuard,
