@@ -66,6 +66,20 @@ describe('Categories admin API (e2e)', () => {
               ? (locale ?? CategoryLocale.UZ_LATN)
               : CategoryLocale.UZ_LATN;
             const selected = translationsByLocale?.[selectedLocale];
+            return { ...category, translations: selected ? [{ locale: selectedLocale, ...selected }] : [] };
+          }),
+      ),
+      listPublicTree: vi.fn(async (locale?: CategoryLocale) =>
+        categories
+          .filter((category) => category.isActive !== false)
+          .map((category) => {
+            const translationsByLocale = category.translations as
+              | Record<string, { name: string; description?: string | null }>
+              | undefined;
+            const selectedLocale = translationsByLocale?.[locale ?? CategoryLocale.UZ_LATN]
+              ? (locale ?? CategoryLocale.UZ_LATN)
+              : CategoryLocale.UZ_LATN;
+            const selected = translationsByLocale?.[selectedLocale];
             return {
               ...category,
               translations: selected
@@ -74,9 +88,9 @@ describe('Categories admin API (e2e)', () => {
             };
           }),
       ),
-      getById: vi.fn(async (id: string, locale?: CategoryLocale) => {
+      getPublicById: vi.fn(async (id: string, locale?: CategoryLocale) => {
         const category = categories.find((item) => item.id === id);
-        if (!category) return undefined;
+        if (!category || category.isActive === false) return undefined;
         const translationsByLocale = category.translations as
           | Record<string, { name: string; description?: string | null }>
           | undefined;
@@ -91,6 +105,7 @@ describe('Categories admin API (e2e)', () => {
             : [],
         };
       }),
+      getById: vi.fn(async (id: string) => categories.find((item) => item.id === id)),
       createCategory: vi.fn(async (input: Record<string, unknown>) => {
         const category = {
           id: CATEGORY_ID,
@@ -104,6 +119,9 @@ describe('Categories admin API (e2e)', () => {
         return category;
       }),
       updateCategory: vi.fn(),
+      listPublicEffective: vi.fn(async (_categoryId: string, _locale?: CategoryLocale) => [
+        { attributeDefinitionId: 'attribute-id', key: 'color' },
+      ]),
       listEffective: vi.fn(async () => [{ attributeDefinitionId: 'attribute-id', key: 'color' }]),
       create: vi.fn(async (_categoryId: string, input: Record<string, unknown>) => input),
       update: vi.fn(async (_categoryId: string, _attributeId: string, input: Record<string, unknown>) => input),
