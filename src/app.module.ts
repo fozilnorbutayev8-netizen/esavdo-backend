@@ -14,6 +14,7 @@ import { AuthModule } from './modules/auth/auth.module.js';
 import { ProductsModule } from './products/products.module.js';
 import { SellersModule } from './modules/sellers/sellers.module.js';
 import { StorageModule } from './modules/storage/storage.module.js';
+import { CartModule } from './modules/cart/cart.module.js';
 
 @Module({
   imports: [
@@ -42,6 +43,7 @@ import { StorageModule } from './modules/storage/storage.module.js';
     SellersModule,
     ProductsModule,
     StorageModule,
+    CartModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -1,0 +1,340 @@
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { DataSource, EntityManager } from 'typeorm';
+import { ProductStatus } from '../../products/product.entity.js';
+
+const MAX_QUANTITY = 99;
+const MAX_DISTINCT_ITEMS = 100;
+
+type VariantRow = {
+  id: string;
+  variant_name: string;
+  price_uzs: number | string;
+  stock: number;
+  is_archived: boolean;
+  product_id: string;
+  product_name: string;
+  product_status: string;
+  category_id: string;
+  approval_status: string;
+  seller_status: string;
+  archived_at: Date | string | null;
+};
+
+type CartLineRow = VariantRow & {
+  cart_item_id: string;
+  quantity: number;
+};
+
+export type CartUnavailableReason =
+  | 'product_unavailable'
+  | 'seller_unavailable'
+  | 'category_unavailable'
+  | 'variant_unavailable'
+  | 'insufficient_stock';
+
+export interface CartResponseItem {
+  variantId: string;
+  product: { id: string; name: string };
+  variant: { id: string; name: string };
+  quantity: number;
+  unitPriceUzs: number;
+  lineTotalUzs: string;
+  available: boolean;
+  unavailableReason?: CartUnavailableReason;
+}
+
+export interface CartResponse {
+  currency: 'UZS';
+  itemCount: number;
+  totalQuantity: number;
+  subtotalUzs: string;
+  canCheckout: boolean;
+  items: CartResponseItem[];
+}
+
+@Injectable()
+export class CartService {
+  constructor(private readonly dataSource: DataSource) {}
+
+  async getCart(userId: string): Promise<CartResponse> {
+    const cart = await this.dataSource.query(
+      'SELECT "id" FROM "carts" WHERE "user_id" = $1',
+      [userId],
+    ) as Array<{ id: string }>;
+    if (!cart.length) return this.toCartResponse([]);
+
+    const rows = await this.dataSource.query(
+      `SELECT ci."id" AS cart_item_id, ci."quantity", variant."id",
+        variant."name" AS variant_name, variant."price_uzs", variant."stock",
+        variant."is_archived", product."id" AS product_id,
+        product."name" AS product_name, product."status" AS product_status,
+        product."category_id" AS category_id,
+        seller."approval_status", seller."seller_status", seller."archived_at"
+      FROM "cart_items" ci
+      INNER JOIN "product_variants" variant ON variant."id" = ci."variant_id"
+      INNER JOIN "products" product ON product."id" = variant."product_id"
+      INNER JOIN "seller_profiles" seller ON seller."id" = product."seller_id"
+      WHERE ci."cart_id" = $1
+      ORDER BY ci."created_at" ASC, ci."id" ASC`,
+      [cart[0].id],
+    ) as CartLineRow[];
+    if (!rows.length) return this.toCartResponse([]);
+
+    const activeCategories = await this.getActiveCategoryAncestors(
+      this.dataSource,
+      [...new Set(rows.map((row) => row.category_id))],
+    );
+    return this.toCartResponse(
+      rows.map((row) => this.toResponseItem(row, activeCategories)),
+    );
+  }
+
+  async addItem(userId: string, variantId: string, quantity: number): Promise<CartResponse> {
+    return this.dataSource.transaction(async (manager) => {
+      const cartId = await this.lockOrCreateCart(manager, userId);
+      const variant = await this.lockVariant(manager, variantId);
+      if (!variant) throw new NotFoundException('Variant topilmadi');
+
+      const existing = await manager.query(
+        'SELECT "id", "quantity" FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2 FOR UPDATE',
+        [cartId, variantId],
+      ) as Array<{ id: string; quantity: number }>;
+      const newQuantity = (existing[0]?.quantity ?? 0) + quantity;
+      if (newQuantity > MAX_QUANTITY) {
+        throw new ConflictException('Savatdagi miqdor 99 tadan oshmasligi kerak');
+      }
+      await this.assertVariantSellable(manager, variant, newQuantity);
+
+      if (!existing.length) {
+        const count = await manager.query(
+          'SELECT count(*)::integer AS count FROM "cart_items" WHERE "cart_id" = $1',
+          [cartId],
+        ) as Array<{ count: number }>;
+        if (count[0].count >= MAX_DISTINCT_ITEMS) {
+          throw new ConflictException('Savatda 100 tadan ortiq turli variant bo‘lishi mumkin emas');
+        }
+        await manager.query(
+          'INSERT INTO "cart_items" ("cart_id", "variant_id", "quantity") VALUES ($1, $2, $3)',
+          [cartId, variantId, quantity],
+        );
+      } else {
+        await manager.query(
+          'UPDATE "cart_items" SET "quantity" = $1, "updated_at" = now() WHERE "id" = $2',
+          [newQuantity, existing[0].id],
+        );
+      }
+
+      return this.getCartWithManager(manager, cartId);
+    });
+  }
+
+  async updateItem(userId: string, variantId: string, quantity: number): Promise<CartResponse> {
+    return this.dataSource.transaction(async (manager) => {
+      const cartId = await this.lockExistingCart(manager, userId);
+      const existing = await manager.query(
+        'SELECT "id" FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2 FOR UPDATE',
+        [cartId, variantId],
+      ) as Array<{ id: string }>;
+      if (!existing.length) throw new NotFoundException('Savat elementi topilmadi');
+
+      const variant = await this.lockVariant(manager, variantId);
+      if (!variant) throw new NotFoundException('Variant topilmadi');
+      if (variant.stock < quantity) {
+        throw new ConflictException('Ombordagi mavjud miqdor yetarli emas');
+      }
+      await manager.query(
+        'UPDATE "cart_items" SET "quantity" = $1, "updated_at" = now() WHERE "id" = $2',
+        [quantity, existing[0].id],
+      );
+      return this.getCartWithManager(manager, cartId);
+    });
+  }
+
+  async removeItem(userId: string, variantId: string): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const cart = await this.lockExistingCartOrNull(manager, userId);
+      if (!cart) return;
+      await manager.query(
+        'DELETE FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2',
+        [cart.id, variantId],
+      );
+    });
+  }
+
+  async clearCart(userId: string): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const cart = await this.lockExistingCartOrNull(manager, userId);
+      if (!cart) return;
+      await manager.query('DELETE FROM "cart_items" WHERE "cart_id" = $1', [cart.id]);
+    });
+  }
+
+  private async lockOrCreateCart(manager: EntityManager, userId: string): Promise<string> {
+    await manager.query(
+      'INSERT INTO "carts" ("user_id") VALUES ($1) ON CONFLICT ("user_id") DO NOTHING',
+      [userId],
+    );
+    const cart = await this.lockExistingCart(manager, userId);
+    return cart;
+  }
+
+  private async lockExistingCart(manager: EntityManager, userId: string): Promise<string> {
+    const cart = await this.lockExistingCartOrNull(manager, userId);
+    if (!cart) throw new NotFoundException('Savat topilmadi');
+    return cart.id;
+  }
+
+  private async lockExistingCartOrNull(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<{ id: string } | null> {
+    const rows = await manager.query(
+      'SELECT "id" FROM "carts" WHERE "user_id" = $1 FOR UPDATE',
+      [userId],
+    ) as Array<{ id: string }>;
+    return rows[0] ?? null;
+  }
+
+  private async lockVariant(manager: EntityManager, variantId: string): Promise<VariantRow | null> {
+    // Product mutations lock product before changing its variant. Keep the same
+    // lock order so cart reads do not deadlock with seller price/stock updates.
+    const productRows = await manager.query(
+      `SELECT product."id"
+      FROM "product_variants" variant
+      INNER JOIN "products" product ON product."id" = variant."product_id"
+      WHERE variant."id" = $1
+      FOR UPDATE OF product`,
+      [variantId],
+    ) as Array<{ id: string }>;
+    if (!productRows.length) return null;
+
+    const rows = await manager.query(
+      `SELECT variant."id", variant."name" AS variant_name,
+        variant."price_uzs", variant."stock", variant."is_archived",
+        product."id" AS product_id, product."name" AS product_name,
+        product."status" AS product_status, product."category_id" AS category_id,
+        seller."approval_status", seller."seller_status", seller."archived_at"
+      FROM "product_variants" variant
+      INNER JOIN "products" product ON product."id" = variant."product_id"
+      INNER JOIN "seller_profiles" seller ON seller."id" = product."seller_id"
+      INNER JOIN "categories" category ON category."id" = product."category_id"
+      WHERE variant."id" = $1
+      FOR UPDATE OF variant, seller, category`,
+      [variantId],
+    ) as VariantRow[];
+    return rows[0] ?? null;
+  }
+
+  private async assertVariantSellable(
+    manager: EntityManager,
+    variant: VariantRow,
+    quantity: number,
+  ): Promise<void> {
+    const categoryStatus = await this.getActiveCategoryAncestors(manager, [variant.category_id]);
+    const item = this.toResponseItem(
+      { ...variant, cart_item_id: '', quantity },
+      categoryStatus,
+    );
+    if (!item.available) {
+      throw new ConflictException('Mahsulot hozir sotuvga yaroqli emas');
+    }
+  }
+
+  private async getActiveCategoryAncestors(
+    executor: Pick<DataSource, 'query'> | Pick<EntityManager, 'query'>,
+    categoryIds: string[],
+  ): Promise<Map<string, boolean>> {
+    if (!categoryIds.length) return new Map();
+    const rows = await executor.query(
+      `WITH RECURSIVE category_ancestors AS (
+        SELECT category."id" AS root_id, category."id", category."parent_id", category."is_active"
+        FROM "categories" category WHERE category."id" = ANY($1::uuid[])
+        UNION
+        SELECT ancestors.root_id, parent."id", parent."parent_id", parent."is_active"
+        FROM category_ancestors ancestors
+        INNER JOIN "categories" parent ON parent."id" = ancestors."parent_id"
+      )
+      SELECT root_id, bool_and("is_active") AS all_active
+      FROM category_ancestors GROUP BY root_id`,
+      [categoryIds],
+    ) as Array<{ root_id: string; all_active: boolean }>;
+    return new Map(rows.map((row) => [row.root_id, row.all_active]));
+  }
+
+  private toResponseItem(
+    row: CartLineRow,
+    activeCategories: Map<string, boolean>,
+  ): CartResponseItem {
+    const price = Number(row.price_uzs);
+    const reason = this.getUnavailableReason(row, activeCategories);
+    const lineTotal = BigInt(price) * BigInt(row.quantity);
+    return {
+      variantId: row.id,
+      product: { id: row.product_id, name: row.product_name },
+      variant: { id: row.id, name: row.variant_name },
+      quantity: row.quantity,
+      unitPriceUzs: price,
+      lineTotalUzs: lineTotal.toString(),
+      available: reason === null,
+      ...(reason ? { unavailableReason: reason } : {}),
+    };
+  }
+
+  private getUnavailableReason(
+    row: VariantRow & { quantity: number },
+    activeCategories: Map<string, boolean>,
+  ): CartUnavailableReason | null {
+    if (row.product_status !== ProductStatus.APPROVED) return 'product_unavailable';
+    if (
+      row.approval_status !== 'approved' ||
+      row.seller_status !== 'active' ||
+      row.archived_at !== null
+    ) return 'seller_unavailable';
+    if (activeCategories.get(row.category_id) !== true) return 'category_unavailable';
+    if (row.is_archived) return 'variant_unavailable';
+    if (row.stock < row.quantity) return 'insufficient_stock';
+    return null;
+  }
+
+  private async getCartWithManager(manager: EntityManager, cartId: string): Promise<CartResponse> {
+    const rows = await manager.query(
+      `SELECT ci."id" AS cart_item_id, ci."quantity", variant."id",
+        variant."name" AS variant_name, variant."price_uzs", variant."stock",
+        variant."is_archived", product."id" AS product_id,
+        product."name" AS product_name, product."status" AS product_status,
+        product."category_id" AS category_id,
+        seller."approval_status", seller."seller_status", seller."archived_at"
+      FROM "cart_items" ci
+      INNER JOIN "product_variants" variant ON variant."id" = ci."variant_id"
+      INNER JOIN "products" product ON product."id" = variant."product_id"
+      INNER JOIN "seller_profiles" seller ON seller."id" = product."seller_id"
+      WHERE ci."cart_id" = $1
+      ORDER BY ci."created_at" ASC, ci."id" ASC`,
+      [cartId],
+    ) as CartLineRow[];
+    const activeCategories = await this.getActiveCategoryAncestors(
+      manager,
+      [...new Set(rows.map((row) => row.category_id))],
+    );
+    return this.toCartResponse(rows.map((row) => this.toResponseItem(row, activeCategories)));
+  }
+
+  private toCartResponse(items: CartResponseItem[]): CartResponse {
+    const subtotal = items.reduce(
+      (sum, item) => sum + (item.available ? BigInt(item.lineTotalUzs) : 0n),
+      0n,
+    );
+    return {
+      currency: 'UZS',
+      itemCount: items.length,
+      totalQuantity: items.reduce((sum, item) => sum + item.quantity, 0),
+      subtotalUzs: subtotal.toString(),
+      canCheckout: items.length > 0 && items.every((item) => item.available),
+      items,
+    };
+  }
+}

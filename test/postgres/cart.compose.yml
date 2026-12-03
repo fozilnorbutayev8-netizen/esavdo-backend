@@ -1,0 +1,21 @@
+services:
+  cart-postgres:
+    image: postgres:17
+    container_name: ${CART_TEST_CONTAINER_NAME:?CART_TEST_CONTAINER_NAME is required}
+    environment:
+      POSTGRES_DB: esavdo_cart_test
+      POSTGRES_USER: cart_test
+      POSTGRES_PASSWORD: ${CART_TEST_POSTGRES_PASSWORD:?CART_TEST_POSTGRES_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${CART_TEST_POSTGRES_PORT:?CART_TEST_POSTGRES_PORT is required}:5432"
+    volumes:
+      - cart_pg_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cart_test -d esavdo_cart_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  cart_pg_test_data:
+    name: ${CART_TEST_VOLUME_NAME:?CART_TEST_VOLUME_NAME is required}

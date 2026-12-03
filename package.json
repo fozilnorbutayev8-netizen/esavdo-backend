@@ -20,7 +20,8 @@
     "test:cov": "vitest run --coverage",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
-    "test:session:pg": "vitest run --config ./vitest.config.session-pg.ts"
+    "test:session:pg": "vitest run --config ./vitest.config.session-pg.ts",
+    "test:cart:pg": "node ./test/run-cart-pg-integration.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1183.0",
