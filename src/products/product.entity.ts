@@ -7,6 +7,7 @@ import { SellerProfile } from '../modules/sellers/seller-profile.entity.js';
 import { Category } from './categories/category.entity.js';
 import { ProductVariant } from './product-variant.entity.js';
 import { ProductAttributeValue } from './product-attribute-value.entity.js';
+import { ProductImage } from './product-image.entity.js';
 
 export enum ProductStatus {
   DRAFT = 'draft',
@@ -64,6 +65,9 @@ export class Product {
 
   @OneToMany(() => ProductAttributeValue, (value) => value.product)
   attributeValues: Relation<ProductAttributeValue[]>;
+
+  @OneToMany(() => ProductImage, (image) => image.product)
+  images: Relation<ProductImage[]>;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;

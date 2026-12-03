@@ -17,17 +17,23 @@ import { ProductRevisionsController } from './product-revisions.controller.js';
 import { ProductModerationController, ProductRevisionModerationController } from './product-moderation.controller.js';
 import { ProductsPublicController } from './products-public.controller.js';
 import { RolesModule } from '../modules/roles/roles.module.js';
+import { StorageModule } from '../modules/storage/storage.module.js';
+import { ProductImage } from './product-image.entity.js';
+import { ProductImagesService } from './product-images.service.js';
+import { AdminProductImagesController, SellerProductImagesController } from './product-images.controller.js';
+import { ProductImageUploadAdmission } from './product-image-upload-admission.js';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Product, ProductVariant, ProductAttributeValue, ProductRevision, Category, SellerProfile]),
+    TypeOrmModule.forFeature([Product, ProductVariant, ProductAttributeValue, ProductRevision, ProductImage, Category, SellerProfile]),
     CategoriesModule,
     SellersModule,
     SecurityModule,
     RolesModule,
+    StorageModule,
   ],
-  controllers: [ProductsController, ProductsPublicController, ProductRevisionsController, ProductModerationController, ProductRevisionModerationController],
-  providers: [ProductsService, ProductAttributeValuesService, ProductRevisionsService],
+  controllers: [ProductsController, ProductsPublicController, ProductRevisionsController, ProductModerationController, ProductRevisionModerationController, SellerProductImagesController, AdminProductImagesController],
+  providers: [ProductsService, ProductAttributeValuesService, ProductRevisionsService, ProductImagesService, ProductImageUploadAdmission],
   exports: [ProductsService],
 })
 export class ProductsModule {}

@@ -198,6 +198,11 @@ export class ProductsService {
       if (![ProductStatus.DRAFT, ProductStatus.REJECTED].includes(product.status)) {
         throw new ConflictException('Mahsulot moderatsiyaga yuborish holatida emas');
       }
+      const primaryImage = await manager.query(
+        'SELECT id FROM product_images WHERE product_id=$1 AND status=$2 AND is_primary=true LIMIT 1',
+        [product.id, 'ready'],
+      );
+      if (!primaryImage.length) throw new BadRequestException('Moderatsiyaga yuborishdan oldin asosiy rasm qo‘shing');
       await this.productAttributeValues.validateRequired(product.id, product.categoryId, manager);
       await manager.getRepository(Product).update({ id: product.id, seller: { id: seller.id } }, {
         status: ProductStatus.PENDING_REVIEW,

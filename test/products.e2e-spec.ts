@@ -26,6 +26,7 @@ import { ProductRevisionsController } from '../src/products/product-revisions.co
 import { ProductModerationController, ProductRevisionModerationController } from '../src/products/product-moderation.controller.js';
 import { ProductRevisionsService } from '../src/products/product-revisions.service.js';
 import { ProductsPublicController } from '../src/products/products-public.controller.js';
+import { ProductImagesService } from '../src/products/product-images.service.js';
 
 const SECRET = 'products-e2e-secret-long-enough-for-signing';
 const SELLER_ID = '00000000-0000-4000-8000-000000000001';
@@ -163,6 +164,7 @@ describe('Products seller API (e2e)', () => {
             }),
           }
         },
+        { provide: ProductImagesService, useValue: { publicImages: vi.fn(async () => new Map()) } },
         { provide: ProductAttributeValuesService, useValue: { list: listAttributeValues, save: saveAttributeValues } },
         {
           provide: ProductRevisionsService, useValue: {
@@ -799,6 +801,7 @@ describe('ProductVariant operational updates without revision (e2e)', () => {
         RolesGuard,
         PermissionsGuard,
         ProductsService,
+        { provide: ProductImagesService, useValue: { publicImages: vi.fn(async () => new Map()) } },
         ProductRevisionsService,
         { provide: Reflector, useValue: new Reflector() },
         { provide: JwtService, useValue: jwt },

@@ -13,7 +13,7 @@ const seller = Object.assign(new SellerProfile(), {
   productLimitUnlimited: false, variantLimit: 10, variantLimitUnlimited: false,
 });
 
-function fixture(options: { owner?: SellerProfile; product?: Product | null; failVariantSave?: boolean; realVariants?: number } = {}) {
+function fixture(options: { owner?: SellerProfile; product?: Product | null; failVariantSave?: boolean; realVariants?: number; hasPrimaryImage?: boolean } = {}) {
   const productValue = Object.assign(new Product(), {
     id: 'product-1', sellerId: seller.id, categoryId: 'category-1',
     seller, category: { id: 'category-1' }, name: 'Camera', description: null,
@@ -44,6 +44,7 @@ function fixture(options: { owner?: SellerProfile; product?: Product | null; fai
     update: vi.fn().mockResolvedValue({ affected: 1 }),
   };
   const manager = {
+    query: vi.fn().mockResolvedValue(options.hasPrimaryImage === false ? [] : [{ id: 'image-primary' }]),
     getRepository: vi.fn((entity) => entity === SellerProfile ? sellerRepo
       : entity === Category ? categoryRepo : entity === Product ? productsRepo : variantsRepo),
   } as unknown as EntityManager;
@@ -217,5 +218,11 @@ describe('ProductsService', () => {
     expect(f.productsRepo.update).toHaveBeenCalledWith(
       { id: 'product-1', seller: { id: seller.id } }, { status: ProductStatus.PENDING_REVIEW },
     );
+  });
+
+  it('requires a ready primary image before product moderation submission', async () => {
+    const f = fixture({ hasPrimaryImage: false });
+    await expect(f.service.submitForReview('seller-user-1', 'product-1')).rejects.toBeInstanceOf(BadRequestException);
+    expect(f.productsRepo.update).not.toHaveBeenCalled();
   });
 });

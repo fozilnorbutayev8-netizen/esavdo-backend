@@ -3,9 +3,11 @@
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module.js';
+import { configureApiBodyParsers } from './http/body-parsers.js';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { bodyParser: false });
+  configureApiBodyParsers(app);
 
   app.useGlobalPipes(
     new ValidationPipe({
