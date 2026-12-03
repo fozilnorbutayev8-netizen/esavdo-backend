@@ -13,6 +13,7 @@ import { OtpModule } from './modules/otp/otp.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { ProductsModule } from './products/products.module.js';
 import { SellersModule } from './modules/sellers/sellers.module.js';
+import { StorageModule } from './modules/storage/storage.module.js';
 
 @Module({
   imports: [
@@ -40,6 +41,7 @@ import { SellersModule } from './modules/sellers/sellers.module.js';
     AuthModule,
     SellersModule,
     ProductsModule,
+    StorageModule,
   ],
   controllers: [AppController],
   providers: [AppService],
