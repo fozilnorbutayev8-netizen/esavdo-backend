@@ -156,6 +156,9 @@ describe('ProductsService public listing', () => {
     expect(f.builders[1]?.addSelect.mock.calls.map(([expression]) => expression)).not.toContain(
       'product.status',
     );
+    const stockExpression = f.builders[1]?.addSelect.mock.calls.find(([expression]) => String(expression).includes('BOOL_OR'))?.[0] as string;
+    expect(stockExpression).toContain('SUM(wi.on_hand_quantity::numeric)');
+    expect(stockExpression).not.toContain('::integer');
   });
 
   it.each([

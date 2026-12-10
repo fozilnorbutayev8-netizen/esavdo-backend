@@ -15,6 +15,7 @@ import { ProductsModule } from './products/products.module.js';
 import { SellersModule } from './modules/sellers/sellers.module.js';
 import { StorageModule } from './modules/storage/storage.module.js';
 import { CartModule } from './modules/cart/cart.module.js';
+import { InventoryModule } from './modules/inventory/inventory.module.js';
 
 @Module({
   imports: [
@@ -44,6 +45,7 @@ import { CartModule } from './modules/cart/cart.module.js';
     ProductsModule,
     StorageModule,
     CartModule,
+    InventoryModule,
   ],
   controllers: [AppController],
   providers: [AppService],

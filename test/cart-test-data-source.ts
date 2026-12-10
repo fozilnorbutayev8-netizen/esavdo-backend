@@ -1,8 +1,28 @@
 import { execFileSync } from 'node:child_process';
 import { DataSource } from 'typeorm';
 import type { DataSourceOptions } from 'typeorm';
+import { describeDockerCliError, resolveDockerCli } from './docker-cli.mjs';
+import { AuthSession } from '../src/modules/auth/sessions/auth-session.entity.js';
+import { Permission } from '../src/modules/roles/permission.entity.js';
+import { Role } from '../src/modules/roles/role.entity.js';
+import { SellerProfile } from '../src/modules/sellers/seller-profile.entity.js';
+import { User } from '../src/modules/users/user.entity.js';
+import { AttributeDefinition } from '../src/products/categories/attribute-definition.entity.js';
+import { AttributeOption } from '../src/products/categories/attribute-option.entity.js';
+import { AttributeOptionTranslation } from '../src/products/categories/attribute-option-translation.entity.js';
+import { AttributeTranslation } from '../src/products/categories/attribute-translation.entity.js';
+import { CategoryAttribute } from '../src/products/categories/category-attribute.entity.js';
+import { Category } from '../src/products/categories/category.entity.js';
+import { CategoryTranslation } from '../src/products/categories/category-translation.entity.js';
+import { ProductAttributeValue } from '../src/products/product-attribute-value.entity.js';
+import { ProductImage } from '../src/products/product-image.entity.js';
+import { Product } from '../src/products/product.entity.js';
+import { ProductVariant } from '../src/products/product-variant.entity.js';
 import { CreateCarts1796230000000 } from '../src/database/migrations/1796230000000-CreateCarts.js';
+import { CreateWarehousesAndInventory1796240000000 } from '../src/database/migrations/1796240000000-CreateWarehousesAndInventory.js';
+import { AddRolesAndPermissions1795894739297 } from '../src/database/migrations/1795894739297-AddRolesAndPermissions.js';
 import { CreateProductsAndVariants1796070000000 } from '../src/database/migrations/1796070000000-CreateProductsAndVariants.js';
+import { AddProductReviewMetadata1796110000000 } from '../src/database/migrations/1796110000000-AddProductReviewMetadata.js';
 import { CreateCategoriesAndTranslations1796030000000 } from '../src/database/migrations/1796030000000-CreateCategoriesAndTranslations.js';
 import { CreateSellerProfiles1796012769000 } from '../src/database/migrations/1796012769000-CreateSellerProfiles.js';
 import { AddPasswordSetupToken1795789822572 } from '../src/database/migrations/1795789822572-AddPasswordSetupToken.js';
@@ -51,7 +71,7 @@ export const CART_TEST_DATABASE_TARGET = Object.freeze({
 });
 
 const CART_TEST_DOCKER = Object.freeze({
-  cli: 'C:\\Users\\Lenovo\\AppData\\Local\\Programs\\DockerDesktop\\resources\\bin\\docker.exe',
+  cli: resolveDockerCli(),
   context: 'desktop-linux',
   container: expectedContainer,
   containerIdPattern: /^[0-9a-f]{64}$/i,
@@ -125,8 +145,8 @@ function docker(args: string[]): string {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-  } catch {
-    throw new Error('Refusing Cart PostgreSQL tests: dedicated Docker target could not be verified');
+  } catch (error) {
+    throw new Error(`Refusing Cart PostgreSQL tests: ${describeDockerCliError(error, CART_TEST_DOCKER.cli)}`);
   }
 }
 
@@ -177,14 +197,22 @@ export function assertCartTestContainer(): void {
 function createCartTestDataSource(): DataSource {
   const options: PostgresOptions = {
     ...CART_TEST_DATABASE_TARGET,
-    entities: [],
+    // Include product entity metadata so PostgreSQL integration tests can run ProductsService transactions.
+    entities: [
+      User, Role, Permission, SellerProfile, AuthSession,
+      Category, CategoryTranslation, CategoryAttribute, AttributeDefinition, AttributeTranslation,
+      AttributeOption, AttributeOptionTranslation, Product, ProductVariant, ProductAttributeValue, ProductImage,
+    ],
     migrations: [
       CreateUsers1795789822571,
       AddPasswordSetupToken1795789822572,
+      AddRolesAndPermissions1795894739297,
       CreateSellerProfiles1796012769000,
       CreateCategoriesAndTranslations1796030000000,
       CreateProductsAndVariants1796070000000,
+      AddProductReviewMetadata1796110000000,
       CreateCarts1796230000000,
+      CreateWarehousesAndInventory1796240000000,
     ],
     migrationsRun: false,
     synchronize: false,

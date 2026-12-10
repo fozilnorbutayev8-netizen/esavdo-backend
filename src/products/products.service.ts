@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
+  BadRequestException, ConflictException, ForbiddenException, Injectable, InternalServerErrorException, NotFoundException,
 } from '@nestjs/common';
 import { DataSource, EntityManager, Not } from 'typeorm';
 import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../modules/sellers/seller-profile.entity.js';
@@ -72,7 +72,7 @@ export class ProductsService {
       const variantRepository = manager.getRepository(ProductVariant);
       const variant = await variantRepository.save(variantRepository.create({
         product, name: 'Standart', sku: this.createSku(), priceUzs: input.priceUzs,
-        stock: input.stock ?? 0, sellerWarehouseCode: null, manufacturerBarcode: null,
+        stock: input.stock ?? 0, inventorySource: 'legacy', sellerWarehouseCode: null, manufacturerBarcode: null,
         isDefault: true, isArchived: false,
       }));
       return this.toProductResponse(product, [variant]);
@@ -90,7 +90,7 @@ export class ProductsService {
       const repository = manager.getRepository(ProductVariant);
       const variant = await repository.save(repository.create({
         product, name: input.name.trim(), sku: this.createSku(), priceUzs: input.priceUzs,
-        stock: input.stock ?? 0, sellerWarehouseCode: input.sellerWarehouseCode?.trim() || null,
+        stock: input.stock ?? 0, inventorySource: 'legacy', sellerWarehouseCode: input.sellerWarehouseCode?.trim() || null,
         manufacturerBarcode: input.manufacturerBarcode?.trim() || null,
         isDefault: false, isArchived: false,
       }));
@@ -149,6 +149,7 @@ export class ProductsService {
       throw new BadRequestException('Yangilash uchun kamida bitta maydon yuboring');
     }
     const updated = await this.updateOperationalVariant(userId, productId, variantId, input);
+    await this.applyWarehouseStock([updated]);
     return {
       id: updated.id,
       productId,
@@ -170,9 +171,13 @@ export class ProductsService {
       const variants = manager.getRepository(ProductVariant);
       const variant = await variants.findOne({
         where: { id: variantId, product: { id: productId, seller: { id: seller.id } } },
+        lock: { mode: 'pessimistic_write' },
       });
       if (!variant) throw new NotFoundException('Variant topilmadi');
       if (variant.isArchived) throw new ConflictException('Arxivlangan variantni yangilab bo‘lmaydi');
+      if (changes.stock !== undefined && variant.inventorySource === 'warehouse') {
+        throw new ConflictException('Ombor inventarizatsiyasiga o‘tgan variant qoldig‘ini ombor API orqali boshqaring');
+      }
 
       const updateFields: Partial<Pick<ProductVariant, 'priceUzs' | 'stock' | 'sellerWarehouseCode'>> = {};
       if (changes.priceUzs !== undefined) updateFields.priceUzs = changes.priceUzs;
@@ -226,6 +231,7 @@ export class ProductsService {
       .getOne();
     if (!product) throw new NotFoundException('Mahsulot topilmadi');
     product.variants = product.variants.filter((variant) => !variant.isArchived);
+    await this.applyWarehouseStock(product.variants);
     return this.toProductResponse(product, product.variants, false);
   }
 
@@ -292,7 +298,9 @@ export class ProductsService {
       .addSelect('product.createdAt', 'createdAt')
       .addSelect('MIN(variant.priceUzs)', 'priceFromUzs')
       .addSelect('MAX(variant.priceUzs)', 'priceToUzs')
-      .addSelect('BOOL_OR(variant.stock > 0)', 'inStock')
+      .addSelect(`BOOL_OR((CASE WHEN variant.inventory_source = 'warehouse' THEN
+        COALESCE((SELECT SUM(wi.on_hand_quantity::numeric) FROM warehouse_inventories wi JOIN warehouses w ON w.id = wi.warehouse_id AND w.is_active = true WHERE wi.variant_id = variant.id), 0)
+        ELSE variant.stock END) > 0)`, 'inStock')
       .groupBy('product.id')
       .addGroupBy('seller.id')
       .addGroupBy('category.id');
@@ -394,5 +402,34 @@ export class ProductsService {
       manufacturerBarcode: variant.manufacturerBarcode,
       isDefault: variant.isDefault, isArchived: variant.isArchived,
     };
+  }
+
+  private async applyWarehouseStock(variants: ProductVariant[]): Promise<void> {
+    const warehouseIds = variants.filter((variant) => variant.inventorySource === 'warehouse').map((variant) => variant.id);
+    if (!warehouseIds.length) return;
+    const rows = await this.dataSource.query(`SELECT "variant_id", COALESCE(SUM("on_hand_quantity"::numeric),0)::text AS "stock"
+      FROM "warehouse_inventories" wi JOIN "warehouses" w ON w."id"=wi."warehouse_id" AND w."is_active"=true
+      WHERE wi."variant_id"=ANY($1::uuid[]) GROUP BY "variant_id"`, [warehouseIds]) as Array<{ variant_id: string; stock: unknown }>;
+    const totals = new Map(rows.map((row) => [row.variant_id, this.parseSafeWarehouseStock(row.stock)]));
+    for (const variant of variants) if (variant.inventorySource === 'warehouse') variant.stock = totals.get(variant.id) ?? 0;
+  }
+
+  /** API stock fields remain Number values; exact totals above MAX_SAFE_INTEGER fail explicitly. */
+  private parseSafeWarehouseStock(value: unknown): number {
+    let quantity: bigint;
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+      return value;
+    }
+    if (typeof value === 'bigint' && value >= 0n) {
+      quantity = value;
+    } else if (typeof value === 'string' && /^\d+$/.test(value)) {
+      quantity = BigInt(value);
+    } else {
+      throw new InternalServerErrorException('Ombor qoldig‘i xavfsiz son chegarasida emas');
+    }
+    if (quantity > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new InternalServerErrorException('Ombor qoldig‘i xavfsiz son chegarasidan oshdi');
+    }
+    return Number(quantity);
   }
 }

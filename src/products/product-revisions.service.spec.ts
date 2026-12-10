@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import type { DataSource, EntityManager } from 'typeorm';
 import { describe, expect, it, vi } from 'vitest';
 import { SellerAccountStatus, SellerApprovalStatus } from '../modules/sellers/seller-profile.entity.js';
@@ -29,6 +29,7 @@ function fixture(options: {
   existingVariants?: Array<{ id: string; sku: string; name?: string; priceUzs?: number; stock?: number; isDefault?: boolean; is_archived?: boolean }>;
   stagedSnapshot?: typeof snapshot;
   sellerBlocked?: boolean;
+  warehouseStock?: unknown;
 } = {}) {
   let currentRevisionStatus = ProductRevisionStatus.PENDING_REVIEW;
   let currentProductName = 'Old name';
@@ -55,7 +56,7 @@ function fixture(options: {
         sku: row.sku,
         name: row.name ?? (index === 0 ? 'Standart' : `Variant ${index + 1}`),
         priceUzs: row.priceUzs ?? 1000,
-        stock: row.stock ?? 4,
+        stock: options.warehouseStock ?? row.stock ?? 4,
         isDefault: row.isDefault ?? index === 0,
         isArchived: Boolean(row.is_archived),
       }));
@@ -71,7 +72,7 @@ function fixture(options: {
     if (sql.includes('FROM product_variants WHERE product_id')) {
       return existingVariants.map((row) => ({
         price_uzs: row.priceUzs ?? 1000,
-        stock: row.stock ?? 4,
+        stock: options.warehouseStock ?? row.stock ?? 4,
         seller_warehouse_code: null,
         ...row,
       }));
@@ -132,6 +133,24 @@ function fixture(options: {
 }
 
 describe('ProductRevisionsService', () => {
+  it('keeps warehouse stock above int32 exact in revision snapshots', async () => {
+    const f = fixture({ warehouseStock: '3000000000' });
+    const result = await f.service.create('seller-user-1', product.id, { name: 'Renamed' });
+    expect(result.snapshot.variants[0]?.stock).toBe(3_000_000_000);
+    const aggregateQueries = f.calls.filter(({ sql }) => sql.includes('SUM(wi.on_hand_quantity'));
+    expect(aggregateQueries.length).toBeGreaterThan(0);
+    expect(aggregateQueries.every(({ sql }) => sql.includes('wi.on_hand_quantity::numeric') && !sql.includes('::integer'))).toBe(true);
+  });
+
+  it('rejects warehouse aggregate values above Number.MAX_SAFE_INTEGER while validating a revision', async () => {
+    const f = fixture({ warehouseStock: '9007199254740992' });
+    await expect(f.service.create('seller-user-1', product.id, { name: 'Renamed' }))
+      .rejects.toBeInstanceOf(InternalServerErrorException);
+    const approval = fixture({ warehouseStock: '9007199254740992' });
+    await expect(approval.service.approveRevision('revision-1', 'admin-1'))
+      .rejects.toBeInstanceOf(InternalServerErrorException);
+  });
+
   it('stages a full revision snapshot and leaves the approved product untouched', async () => {
     const f = fixture();
     const result = await f.service.create('seller-user-1', product.id, { name: 'New name' });

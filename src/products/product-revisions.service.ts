@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
+  BadRequestException, ConflictException, ForbiddenException, Injectable, InternalServerErrorException, NotFoundException,
 } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../modules/sellers/seller-profile.entity.js';
@@ -209,12 +209,16 @@ export class ProductRevisionsService {
   }
 
   private async loadSnapshot(manager: EntityManager, product: ProductRow): Promise<ProductRevisionSnapshot> {
-    const variants = await manager.query(
-      `SELECT id, name, sku, price_uzs AS "priceUzs", stock,
+    const variantRows = await manager.query(
+      `SELECT id, name, sku, price_uzs AS "priceUzs",
+        CASE WHEN product_variants.inventory_source='warehouse' THEN
+          COALESCE((SELECT SUM(wi.on_hand_quantity::numeric) FROM warehouse_inventories wi JOIN warehouses w ON w.id=wi.warehouse_id AND w.is_active=true WHERE wi.variant_id=product_variants.id),0)
+          ELSE stock END AS stock,
         seller_warehouse_code AS "sellerWarehouseCode", manufacturer_barcode AS "manufacturerBarcode",
         is_default AS "isDefault", is_archived AS "isArchived"
        FROM product_variants WHERE product_id = $1 ORDER BY is_default DESC, created_at, id`, [product.id],
-    ) as VariantRow[];
+    ) as Array<Omit<VariantRow, 'stock'> & { stock: unknown }>;
+    const variants: VariantRow[] = variantRows.map((row) => ({ ...row, stock: this.parseSafeWarehouseStock(row.stock) }));
     const attributeRows = await manager.query(
       `SELECT value.attribute_definition_id, definition.type, value.text_value,
         value.number_value, value.boolean_value, value.option_id
@@ -244,14 +248,18 @@ export class ProductRevisionsService {
     allowStagedSku = false,
   ): Promise<ProductRevisionSnapshot['variants']> {
     const currentRows = await manager.query(
-      `SELECT id, sku, is_archived, price_uzs, stock, seller_warehouse_code FROM product_variants WHERE product_id = $1`,
+      `SELECT id, sku, is_archived, price_uzs,
+        CASE WHEN product_variants.inventory_source='warehouse' THEN
+          COALESCE((SELECT SUM(wi.on_hand_quantity::numeric) FROM warehouse_inventories wi JOIN warehouses w ON w.id=wi.warehouse_id AND w.is_active=true WHERE wi.variant_id=product_variants.id),0)
+          ELSE stock END AS stock,
+        seller_warehouse_code FROM product_variants WHERE product_id = $1`,
       [productId],
     ) as Array<{
       id: string;
       sku: string;
       is_archived?: boolean;
       price_uzs?: number;
-      stock?: number;
+      stock?: unknown;
       seller_warehouse_code?: string | null;
     }>;
     const current = new Map(
@@ -261,7 +269,7 @@ export class ProductRevisionsService {
           sku: row.sku,
           isArchived: Boolean(row.is_archived),
           priceUzs: row.price_uzs,
-          stock: row.stock,
+          stock: row.stock === undefined ? undefined : this.parseSafeWarehouseStock(row.stock),
           sellerWarehouseCode: row.seller_warehouse_code,
         },
       ]),
@@ -445,6 +453,25 @@ export class ProductRevisionsService {
       variantLimit: row.variant_limit,
       variantLimitUnlimited: row.variant_limit_unlimited,
     });
+  }
+
+  /** Revision stock stays a Number; exact totals above MAX_SAFE_INTEGER fail explicitly. */
+  private parseSafeWarehouseStock(value: unknown): number {
+    let quantity: bigint;
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+      return value;
+    }
+    if (typeof value === 'bigint' && value >= 0n) {
+      quantity = value;
+    } else if (typeof value === 'string' && /^\d+$/.test(value)) {
+      quantity = BigInt(value);
+    } else {
+      throw new InternalServerErrorException('Ombor qoldig‘i xavfsiz son chegarasida emas');
+    }
+    if (quantity > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new InternalServerErrorException('Ombor qoldig‘i xavfsiz son chegarasidan oshdi');
+    }
+    return Number(quantity);
   }
 
   private async getOwnedProduct(executor: DataSource | EntityManager, userId: string, productId: string, lock: boolean): Promise<ProductRow> {

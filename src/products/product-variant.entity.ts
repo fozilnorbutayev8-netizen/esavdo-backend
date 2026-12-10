@@ -12,6 +12,7 @@ import { Product } from './product.entity.js';
 @Check('CHK_product_variants_name_not_blank', 'length(trim("name")) > 0')
 @Check('CHK_product_variants_price_nonnegative', '"price_uzs" >= 0')
 @Check('CHK_product_variants_stock_nonnegative', '"stock" >= 0')
+@Check('CHK_product_variants_inventory_source', '"inventory_source" IN (\'legacy\', \'warehouse\')')
 export class ProductVariant {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -34,6 +35,9 @@ export class ProductVariant {
 
   @Column({ name: 'stock', type: 'integer', default: 0 })
   stock: number;
+
+  @Column({ name: 'inventory_source', type: 'varchar', length: 16, default: 'legacy' })
+  inventorySource: 'legacy' | 'warehouse';
 
   @Column({ name: 'seller_warehouse_code', type: 'varchar', length: 100, nullable: true })
   sellerWarehouseCode: string | null;

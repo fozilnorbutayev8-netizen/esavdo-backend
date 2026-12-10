@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import type { DataSource, EntityManager } from 'typeorm';
 import { describe, expect, it, vi } from 'vitest';
 import { Category } from './categories/category.entity.js';
@@ -128,6 +128,7 @@ describe('ProductsService', () => {
     })).resolves.toEqual({ id: 'variant-1', sellerWarehouseCode: 'BIN-42' });
     expect(f.variantsRepo.findOne).toHaveBeenCalledWith({
       where: { id: 'variant-1', product: { id: 'product-1', seller: { id: seller.id } } },
+      lock: { mode: 'pessimistic_write' },
     });
   });
 
@@ -181,10 +182,20 @@ describe('ProductsService', () => {
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
+  it('does not allow the legacy stock endpoint to mutate a warehouse-managed variant', async () => {
+    const f = fixture();
+    f.productValue.status = ProductStatus.APPROVED;
+    f.variantValue.inventorySource = 'warehouse';
+    await expect(f.service.updateVariantStock('seller-user-1', 'product-1', 'variant-1', { stock: 12 }))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(f.variantsRepo.update).not.toHaveBeenCalled();
+  });
+
   it('only returns approved products from active sellers and categories publicly', async () => {
     const publicVariant = Object.assign(new ProductVariant(), {
       id: 'variant-1', productId: 'product-1', name: 'Standart', sku: 'ESV-1',
       priceUzs: 100, stock: 1, sellerWarehouseCode: 'PRIVATE-BIN', isDefault: true, isArchived: false,
+      inventorySource: 'warehouse',
     });
     const publicProduct = Object.assign(new Product(), {
       id: 'product-1', sellerId: seller.id, categoryId: 'category-1', name: 'Camera',
@@ -196,6 +207,7 @@ describe('ProductsService', () => {
       getOne: vi.fn().mockResolvedValue(publicProduct),
     };
     const service = new ProductsService({
+      query: vi.fn().mockResolvedValue([{ variant_id: 'variant-1', stock: 4 }]),
       getRepository: vi.fn().mockReturnValue({ createQueryBuilder: vi.fn().mockReturnValue(builder) }),
     } as unknown as DataSource, { validateRequired: vi.fn() } as never);
     const result = await service.findPublicProduct('product-1');
@@ -206,6 +218,33 @@ describe('ProductsService', () => {
       sellerStatus: SellerAccountStatus.ACTIVE,
     });
     expect(result.variants[0]).not.toHaveProperty('sellerWarehouseCode');
+    expect(result.variants[0].stock).toBe(4);
+  });
+
+  it('preserves warehouse totals above int32 and rejects totals beyond the safe Number range', async () => {
+    const publicVariant = Object.assign(new ProductVariant(), {
+      id: 'variant-1', productId: 'product-1', name: 'Standart', sku: 'ESV-1',
+      priceUzs: 100, stock: 1, isDefault: true, isArchived: false, inventorySource: 'warehouse',
+    });
+    const publicProduct = Object.assign(new Product(), {
+      id: 'product-1', sellerId: seller.id, categoryId: 'category-1', name: 'Camera',
+      description: null, status: ProductStatus.APPROVED, variants: [publicVariant],
+    });
+    const builder = {
+      innerJoin: vi.fn().mockReturnThis(), leftJoinAndSelect: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(), andWhere: vi.fn().mockReturnThis(), getOne: vi.fn().mockResolvedValue(publicProduct),
+    };
+    const query = vi.fn().mockResolvedValue([{ variant_id: 'variant-1', stock: '3000000000' }]);
+    const service = new ProductsService({
+      query, getRepository: vi.fn().mockReturnValue({ createQueryBuilder: vi.fn().mockReturnValue(builder) }),
+    } as unknown as DataSource, {} as never);
+
+    await expect(service.findPublicProduct('product-1')).resolves.toMatchObject({ variants: [{ stock: 3_000_000_000 }] });
+    expect(query.mock.calls[0]?.[0]).toContain('SUM("on_hand_quantity"::numeric)');
+    expect(query.mock.calls[0]?.[0]).toContain('::text AS "stock"');
+
+    query.mockResolvedValueOnce([{ variant_id: 'variant-1', stock: '9007199254740992' }]);
+    await expect(service.findPublicProduct('product-1')).rejects.toBeInstanceOf(InternalServerErrorException);
   });
 
   it('validates product attributes inside the submission transaction', async () => {

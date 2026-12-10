@@ -69,7 +69,10 @@ export class CartService {
 
     const rows = await this.dataSource.query(
       `SELECT ci."id" AS cart_item_id, ci."quantity", variant."id",
-        variant."name" AS variant_name, variant."price_uzs", variant."stock",
+        variant."name" AS variant_name, variant."price_uzs",
+        CASE WHEN variant."inventory_source"='warehouse' THEN
+          (SELECT LEAST(COALESCE(SUM(wi."on_hand_quantity"::numeric), 0), 99)::integer FROM "warehouse_inventories" wi JOIN "warehouses" w ON w."id"=wi."warehouse_id" AND w."is_active"=true WHERE wi."variant_id"=variant."id")
+          ELSE variant."stock" END AS "stock",
         variant."is_archived", product."id" AS product_id,
         product."name" AS product_name, product."status" AS product_status,
         product."category_id" AS category_id,
@@ -214,7 +217,9 @@ export class CartService {
 
     const rows = await manager.query(
       `SELECT variant."id", variant."name" AS variant_name,
-        variant."price_uzs", variant."stock", variant."is_archived",
+        variant."price_uzs", CASE WHEN variant."inventory_source"='warehouse' THEN
+          (SELECT LEAST(COALESCE(SUM(wi."on_hand_quantity"::numeric), 0), 99)::integer FROM "warehouse_inventories" wi JOIN "warehouses" w ON w."id"=wi."warehouse_id" AND w."is_active"=true WHERE wi."variant_id"=variant."id")
+          ELSE variant."stock" END AS "stock", variant."is_archived",
         product."id" AS product_id, product."name" AS product_name,
         product."status" AS product_status, product."category_id" AS category_id,
         seller."approval_status", seller."seller_status", seller."archived_at"
@@ -303,7 +308,10 @@ export class CartService {
   private async getCartWithManager(manager: EntityManager, cartId: string): Promise<CartResponse> {
     const rows = await manager.query(
       `SELECT ci."id" AS cart_item_id, ci."quantity", variant."id",
-        variant."name" AS variant_name, variant."price_uzs", variant."stock",
+        variant."name" AS variant_name, variant."price_uzs",
+        CASE WHEN variant."inventory_source"='warehouse' THEN
+          (SELECT LEAST(COALESCE(SUM(wi."on_hand_quantity"::numeric), 0), 99)::integer FROM "warehouse_inventories" wi JOIN "warehouses" w ON w."id"=wi."warehouse_id" AND w."is_active"=true WHERE wi."variant_id"=variant."id")
+          ELSE variant."stock" END AS "stock",
         variant."is_archived", product."id" AS product_id,
         product."name" AS product_name, product."status" AS product_status,
         product."category_id" AS category_id,
