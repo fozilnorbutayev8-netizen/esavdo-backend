@@ -4,6 +4,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { createApplicationPostgresSslOptions } from './database/postgres-ssl.config.js';
 
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
@@ -33,6 +34,10 @@ import { InventoryModule } from './modules/inventory/inventory.module.js';
         username: configService.get<string>('DB_USERNAME'),
         password: configService.get<string>('DB_PASSWORD'),
         database: configService.get<string>('DB_DATABASE'),
+        ssl: createApplicationPostgresSslOptions({
+          DB_SSL: configService.get<string>('DB_SSL'),
+          DB_SSL_CA: configService.get<string>('DB_SSL_CA'),
+        }),
         autoLoadEntities: true,
         synchronize: false,
       }),

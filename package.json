@@ -9,6 +9,8 @@
   "scripts": {
     "build": "nest build",
     "deploy": "nest deploy",
+    "migration:show": "typeorm migration:show -d dist/database/production-migration-data-source.js",
+    "migration:run": "typeorm migration:run -d dist/database/production-migration-data-source.js",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
