@@ -4,6 +4,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 import { isUUID } from 'class-validator';
+import { lockCategoryAncestors } from '../../products/categories/category-locking.js';
 import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../sellers/seller-profile.entity.js';
 import type { InventoryMovementType } from './inventory-movement.entity.js';
 import { CreateWarehouseDto, InventoryListQueryDto, UpdateWarehouseDto } from './dto/warehouse.dto.js';
@@ -118,12 +119,17 @@ export class InventoryService {
   }
 
   async adminUpdateWarehouse(warehouseId: string, input: { isActive?: boolean; priority?: number }) {
-    const rows = await this.dataSource.query(`UPDATE "warehouses" SET
-      "is_active"=COALESCE($2,"is_active"), "priority"=COALESCE($3,"priority"), "updated_at"=now()
-      WHERE "id"=$1 RETURNING "id","seller_id","name","address","latitude","longitude","is_active","priority","created_at","updated_at"`,
-      [warehouseId, input.isActive ?? null, input.priority ?? null]) as WarehouseRow[];
-    if (!rows.length) throw new NotFoundException('Ombor topilmadi');
-    return this.toWarehouse(rows[0]);
+    return this.dataSource.transaction(async (manager) => {
+      const discovery = await manager.query('SELECT seller_id FROM warehouses WHERE id=$1', [warehouseId]) as Array<{ seller_id: string }>;
+      if (!discovery[0]) throw new NotFoundException('Ombor topilmadi');
+      const current = await this.lockWarehouse(manager, warehouseId, discovery[0].seller_id);
+      if (!current) throw new NotFoundException('Ombor topilmadi');
+      const rows = await manager.query(`UPDATE "warehouses" SET
+        "is_active"=COALESCE($2,"is_active"), "priority"=COALESCE($3,"priority"), "updated_at"=now()
+        WHERE "id"=$1 RETURNING "id","seller_id","name","address","latitude","longitude","is_active","priority","created_at","updated_at"`,
+        [warehouseId, input.isActive ?? null, input.priority ?? null]) as WarehouseRow[];
+      return this.toWarehouse(rows[0]);
+    });
   }
 
   async adminListInventory(warehouseId: string, query: InventoryListQueryDto) {
@@ -217,6 +223,7 @@ export class InventoryService {
     const source = this.operationReference('adjustment', [warehouseId, variantId, dto.quantityDelta, dto.reason.trim()]);
     try {
       return await this.dataSource.transaction(async (manager) => {
+        await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`adjust:${dto.idempotencyKey}`]);
         const seller = await this.getSeller(manager, userId);
         const warehouse = await this.lockWarehouse(manager, warehouseId, seller.id);
         if (!warehouse) throw new NotFoundException('Ombor topilmadi');
@@ -274,11 +281,11 @@ export class InventoryService {
     const sourceRef = this.operationReference('transfer', [sourceWarehouseId, destinationWarehouseId, variantId, dto.quantity, dto.reason.trim()]);
     try {
       return await this.dataSource.transaction(async (manager) => {
-        const seller = await this.getSeller(manager, userId);
         await manager.query(
           'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
           [`inventory-transfer:${dto.idempotencyKey}`],
         );
+        const seller = await this.getSeller(manager, userId);
         const warehouseIds = [sourceWarehouseId, destinationWarehouseId].sort();
         const warehouses: WarehouseRow[] = [];
         for (const id of warehouseIds) {
@@ -358,23 +365,22 @@ export class InventoryService {
     }
     const confirmationById = new Map(confirmations.map((variant) => [variant.variantId, variant.legacyStock]));
     return this.dataSource.transaction(async (manager) => {
-      const seller = await this.getSeller(manager, userId);
-      const lockedSeller = await manager.getRepository(SellerProfile).findOne({
-        where: { id: seller.id },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!lockedSeller) throw new NotFoundException('Seller topilmadi');
-      if (
-        lockedSeller.approvalStatus !== SellerApprovalStatus.APPROVED ||
-        lockedSeller.sellerStatus !== SellerAccountStatus.ACTIVE ||
-        lockedSeller.archivedAt !== null
-      ) {
-        throw new ForbiddenException('Tasdiqlangan va faol seller profili talab qilinadi');
+      // Opening-balance movement IDs are deterministic, so reserve their
+      // idempotency keys before SellerProfile/Warehouse/category locks.
+      for (const variantId of [...variantIds].sort()) {
+        await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`legacy-opening:${variantId}`]);
       }
+      const seller = await this.getSeller(manager, userId, true);
       const warehouse = await this.lockWarehouse(manager, warehouseId, seller.id);
       if (!warehouse) throw new NotFoundException('Ombor topilmadi');
       if (!warehouse.is_active) throw new ConflictException('Faol bo‘lmagan omborga eski qoldiqni ko‘chirib bo‘lmaydi');
       const ids = [...variantIds].sort();
+      const categories = await manager.query(
+        `SELECT DISTINCT p.category_id FROM products p JOIN product_variants v ON v.product_id=p.id
+         WHERE p.seller_id=$1 AND (v.inventory_source='legacy' OR v.id=ANY($2::uuid[])) ORDER BY p.category_id`,
+        [seller.id, ids],
+      ) as Array<{ category_id: string }>;
+      await lockCategoryAncestors(manager, categories.map((row) => row.category_id));
       await manager.query(
         `SELECT p."id" FROM "products" p
          WHERE p."seller_id"=$1
@@ -514,8 +520,14 @@ export class InventoryService {
     return selected;
   }
 
-  private async getSeller(manager: EntityManager, userId: string): Promise<SellerProfile> {
-    const seller = await manager.getRepository(SellerProfile).findOne({ where: { user: { id: userId } } });
+  private async getSeller(manager: EntityManager, userId: string, lock = false): Promise<SellerProfile> {
+    let seller: SellerProfile | null;
+    if (lock) {
+      const rows = await manager.query('SELECT id FROM seller_profiles WHERE user_id=$1 FOR UPDATE', [userId]) as Array<{ id: string }>;
+      seller = rows[0] ? await manager.getRepository(SellerProfile).findOneBy({ id: rows[0].id }) : null;
+    } else {
+      seller = await manager.getRepository(SellerProfile).findOne({ where: { user: { id: userId } } });
+    }
     if (!seller || seller.approvalStatus !== SellerApprovalStatus.APPROVED || seller.sellerStatus !== SellerAccountStatus.ACTIVE || seller.archivedAt !== null) {
       throw new ForbiddenException('Tasdiqlangan va faol seller profili talab qilinadi');
     }
@@ -528,9 +540,12 @@ export class InventoryService {
   }
 
   private async lockSellerVariant(manager: EntityManager, variantId: string, sellerId: string): Promise<VariantLockRow | null> {
-    const productRows = await manager.query(`SELECT p."id" FROM "products" p JOIN "product_variants" v ON v."product_id"=p."id"
-      WHERE v."id"=$1 AND p."seller_id"=$2 FOR UPDATE OF p`, [variantId, sellerId]) as Array<{ id: string }>;
-    if (!productRows.length) return null;
+    const discovery = await manager.query(`SELECT p.id AS product_id,p.category_id,p.seller_id
+      FROM products p JOIN product_variants v ON v.product_id=p.id WHERE v.id=$1`, [variantId]) as Array<{ product_id: string; category_id: string; seller_id: string }>;
+    if (!discovery[0] || discovery[0].seller_id !== sellerId) return null;
+    await lockCategoryAncestors(manager, [discovery[0].category_id]);
+    const productRows = await manager.query('SELECT id,category_id,seller_id FROM products WHERE id=$1 FOR UPDATE', [discovery[0].product_id]) as Array<{ id: string; category_id: string; seller_id: string }>;
+    if (!productRows[0] || productRows[0].seller_id !== sellerId || productRows[0].category_id !== discovery[0].category_id) throw new ConflictException('Mahsulot parallel o‘zgardi; qayta urinib ko‘ring');
     const rows = await manager.query('SELECT "id","product_id","stock","inventory_source" FROM "product_variants" WHERE "id"=$1 FOR UPDATE', [variantId]) as VariantLockRow[];
     return rows[0] ?? null;
   }

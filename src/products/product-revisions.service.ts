@@ -7,6 +7,7 @@ import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../mod
 import { CreateProductRevisionDto } from './dto/create-product-revision.dto.js';
 import { ProductAttributeInputDto } from './dto/product-attribute-value.dto.js';
 import { ProductAttributeValuesService } from './product-attribute-values.service.js';
+import { lockCategoryAncestors } from './categories/category-locking.js';
 import { Product, ProductStatus } from './product.entity.js';
 import { ProductRevision, ProductRevisionSnapshot, ProductRevisionStatus } from './product-revision.entity.js';
 
@@ -34,6 +35,9 @@ export class ProductRevisionsService {
     try {
       return await this.dataSource.transaction(async (manager) => {
         const seller = await this.getWritableSeller(manager, userId);
+        const categoryRows = await manager.query('SELECT category_id FROM products WHERE id=$1 AND seller_id=$2', [productId, seller.id]) as Array<{ category_id: string }>;
+        if (!categoryRows[0]) throw new NotFoundException('Mahsulot topilmadi');
+        await lockCategoryAncestors(manager, [categoryRows[0].category_id, ...(changes.categoryId ? [changes.categoryId] : [])]);
         const product = await this.getOwnedProduct(manager, userId, productId, true);
         if (product.status !== ProductStatus.APPROVED) {
           throw new ConflictException('Revision faqat tasdiqlangan mahsulot uchun yaratiladi');
@@ -120,6 +124,14 @@ export class ProductRevisionsService {
   async approveRevision(revisionId: string, adminUserId: string) {
     return this.dataSource.transaction(async (manager) => {
       const productId = await this.getRevisionProductId(manager, revisionId);
+      const hint = await manager.query(
+        `SELECT product.seller_id, product.category_id AS current_category, revision.snapshot
+         FROM products product JOIN product_revisions revision ON revision.product_id=product.id
+         WHERE product.id=$1 AND revision.id=$2`, [productId, revisionId],
+      ) as Array<{ seller_id: string; current_category: string; snapshot: ProductRevisionSnapshot }>;
+      if (!hint[0]) throw new NotFoundException('Revision topilmadi');
+      await manager.query('SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE', [hint[0].seller_id]);
+      await lockCategoryAncestors(manager, [hint[0].current_category, hint[0].snapshot.categoryId]);
       await this.lockProduct(manager, productId);
       const revision = await this.getPendingRevision(manager, revisionId, productId);
       const productRows = await manager.query(
@@ -165,11 +177,7 @@ export class ProductRevisionsService {
 
   async approveProduct(productId: string, adminUserId: string) {
     return this.dataSource.transaction(async (manager) => {
-      const rows = await manager.query(
-        'SELECT id, category_id, status FROM products WHERE id = $1 FOR UPDATE', [productId],
-      ) as Array<{ id: string; category_id: string; status: ProductStatus }>;
-      const product = rows[0];
-      if (!product) throw new NotFoundException('Mahsulot topilmadi');
+      const product = await this.lockProduct(manager, productId);
       if (product.status !== ProductStatus.PENDING_REVIEW) throw new ConflictException('Mahsulot pending_review holatida emas');
       await this.attributeValues.validateRequired(productId, product.category_id, manager);
       await manager.getRepository(Product).update({ id: productId, status: ProductStatus.PENDING_REVIEW }, {
@@ -475,6 +483,26 @@ export class ProductRevisionsService {
   }
 
   private async getOwnedProduct(executor: DataSource | EntityManager, userId: string, productId: string, lock: boolean): Promise<ProductRow> {
+    if (lock && executor instanceof EntityManager) {
+      const discovery = await executor.query(
+        `SELECT product.id, product.seller_id, product.category_id, product.name, product.description, product.status
+         FROM products product JOIN seller_profiles seller ON seller.id=product.seller_id
+         WHERE product.id=$1 AND seller.user_id=$2`, [productId, userId],
+      ) as ProductRow[];
+      if (!discovery[0]) throw new NotFoundException('Mahsulot topilmadi');
+      await executor.query('SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE', [discovery[0].seller_id]);
+      await lockCategoryAncestors(executor, [discovery[0].category_id]);
+      const rows = await executor.query(
+        `SELECT product.id, product.seller_id, product.name, product.description, product.category_id, product.status
+         FROM products product JOIN seller_profiles seller ON seller.id=product.seller_id
+         WHERE product.id=$1 AND seller.user_id=$2 FOR UPDATE OF product`, [productId, userId],
+      ) as ProductRow[];
+      if (!rows[0]) throw new NotFoundException('Mahsulot topilmadi');
+      if (rows[0].seller_id !== discovery[0].seller_id || rows[0].category_id !== discovery[0].category_id) {
+        throw new ConflictException('Mahsulot parallel o‘zgardi; qayta urinib ko‘ring');
+      }
+      return rows[0];
+    }
     const rows = await executor.query(
       `SELECT product.id, product.name, product.description, product.category_id, product.status
        FROM products product JOIN seller_profiles seller ON seller.id = product.seller_id
@@ -492,10 +520,15 @@ export class ProductRevisionsService {
   }
 
   private async lockProduct(manager: EntityManager, productId: string): Promise<ProductRow> {
+    const discovery = await manager.query('SELECT id,seller_id,category_id FROM products WHERE id=$1', [productId]) as Array<{ id: string; seller_id: string; category_id: string }>;
+    if (!discovery[0]) throw new NotFoundException('Mahsulot topilmadi');
+    await manager.query('SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE', [discovery[0].seller_id]);
+    await lockCategoryAncestors(manager, [discovery[0].category_id]);
     const rows = await manager.query(
-      'SELECT id, name, description, category_id, status FROM products WHERE id = $1 FOR UPDATE', [productId],
+      'SELECT id, seller_id, name, description, category_id, status FROM products WHERE id = $1 FOR UPDATE', [productId],
     ) as ProductRow[];
     if (!rows[0]) throw new NotFoundException('Mahsulot topilmadi');
+    if (rows[0].seller_id !== discovery[0].seller_id || rows[0].category_id !== discovery[0].category_id) throw new ConflictException('Mahsulot parallel o‘zgardi; qayta urinib ko‘ring');
     return rows[0];
   }
 

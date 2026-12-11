@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import type { CreateCategoryAttributeDto, UpdateCategoryAttributeDto } from './dto/category-attribute.dto.js';
+import { lockCategoryAncestors } from './category-locking.js';
 
 type ChainRow = {
   category_id: string;
@@ -78,7 +79,7 @@ export class CategoryAttributesService {
       ? 'WHERE parent.is_active = true'
       : '';
     const rows = (await query(
-      `WITH RECURSIVE category_chain AS (
+      `WITH RECURSIVE category_chain(category_id, parent_id, depth) AS (
          SELECT id, parent_id, 0 AS depth FROM categories ${categoryPredicate}
          UNION ALL
          SELECT parent.id, parent.parent_id, child.depth + 1
@@ -90,7 +91,7 @@ export class CategoryAttributesService {
          link.is_required, link.is_visible, link.is_variant, link.sort_order, link.usage, link.is_hidden,
          translation.locale, translation.name, translation.description
        FROM category_chain chain
-       JOIN category_attributes link ON link.category_id = chain.id
+       JOIN category_attributes link ON link.category_id = chain.category_id
        JOIN attribute_definitions definition ON definition.id = link.attribute_definition_id
        LEFT JOIN attribute_translations translation
          ON translation.attribute_definition_id = definition.id AND translation.locale = $2
@@ -136,14 +137,21 @@ export class CategoryAttributesService {
 
   async create(categoryId: string, input: CreateCategoryAttributeDto) {
     const values = this.values(input);
-    await this.dataSource.query(
-      `INSERT INTO category_attributes
-       (category_id, attribute_definition_id, is_required, is_visible, is_variant, sort_order, usage, is_hidden)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-       ON CONFLICT (category_id, attribute_definition_id) DO NOTHING`,
-      [categoryId, input.attributeDefinitionId, ...values],
-    );
-    return this.getLocal(categoryId, input.attributeDefinitionId);
+    return this.dataSource.transaction(async (manager) => {
+      await lockCategoryAncestors(manager, [categoryId]);
+      const definitions = await manager.query(
+        'SELECT id FROM attribute_definitions WHERE id=$1 FOR SHARE', [input.attributeDefinitionId],
+      );
+      if (!definitions.length) throw new NotFoundException('Atribut ta’rifi topilmadi');
+      await manager.query(
+        `INSERT INTO category_attributes
+         (category_id, attribute_definition_id, is_required, is_visible, is_variant, sort_order, usage, is_hidden)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (category_id, attribute_definition_id) DO NOTHING`,
+        [categoryId, input.attributeDefinitionId, ...values],
+      );
+      return this.getLocal(categoryId, input.attributeDefinitionId, manager);
+    });
   }
 
   async update(categoryId: string, attributeId: string, input: UpdateCategoryAttributeDto) {
@@ -159,24 +167,34 @@ export class CategoryAttributesService {
         setParts.push(`"${columnNames[field]}" = $${parameters.length}`);
       }
     }
-    if (setParts.length) {
-      setParts.push('"updated_at" = now()');
-      const changed = await this.dataSource.query(
-        `UPDATE category_attributes SET ${setParts.join(', ')} WHERE category_id = $1 AND attribute_definition_id = $2 RETURNING id`,
-        parameters,
+    return this.dataSource.transaction(async (manager) => {
+      await lockCategoryAncestors(manager, [categoryId]);
+      const rows = await manager.query(
+        `SELECT id FROM category_attributes WHERE category_id=$1 AND attribute_definition_id=$2
+         ORDER BY id FOR UPDATE`, [categoryId, attributeId],
       );
-      if (!changed.length) throw new NotFoundException('Kategoriya atributi topilmadi');
-    }
-    return this.getLocal(categoryId, attributeId);
+      if (!rows.length) throw new NotFoundException('Kategoriya atributi topilmadi');
+      if (setParts.length) {
+        setParts.push('"updated_at" = now()');
+        await manager.query(
+          `UPDATE category_attributes SET ${setParts.join(', ')} WHERE category_id = $1 AND attribute_definition_id = $2`,
+          parameters,
+        );
+      }
+      return this.getLocal(categoryId, attributeId, manager);
+    });
   }
 
   async remove(categoryId: string, attributeId: string) {
-    const result = await this.dataSource.query(
-      'DELETE FROM category_attributes WHERE category_id = $1 AND attribute_definition_id = $2 RETURNING id',
-      [categoryId, attributeId],
-    );
-    if (!result.length) throw new NotFoundException('Kategoriya atributi topilmadi');
-    return { success: true };
+    return this.dataSource.transaction(async (manager) => {
+      await lockCategoryAncestors(manager, [categoryId]);
+      const result = await manager.query(
+        'DELETE FROM category_attributes WHERE category_id = $1 AND attribute_definition_id = $2 RETURNING id',
+        [categoryId, attributeId],
+      );
+      if (!result.length) throw new NotFoundException('Kategoriya atributi topilmadi');
+      return { success: true };
+    });
   }
 
   private values(input: CreateCategoryAttributeDto): unknown[] {
@@ -184,8 +202,9 @@ export class CategoryAttributesService {
       input.sortOrder ?? null, input.usage ?? null, input.isHidden ?? null];
   }
 
-  private async getLocal(categoryId: string, attributeId: string) {
-    const rows = await this.dataSource.query(
+  private async getLocal(categoryId: string, attributeId: string, manager?: EntityManager) {
+    const executor = manager ?? this.dataSource.manager;
+    const rows = await executor.query(
       `SELECT id, category_id AS "categoryId", attribute_definition_id AS "attributeDefinitionId",
         is_required AS "isRequired", is_visible AS "isVisible", is_variant AS "isVariant",
         sort_order AS "sortOrder", usage, is_hidden AS "isHidden"

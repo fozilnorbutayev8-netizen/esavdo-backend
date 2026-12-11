@@ -1,9 +1,9 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import type { EntityManager } from 'typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { AttributeType } from './categories/attribute-definition.entity.js';
 import { CategoryAttributesService, EffectiveCategoryAttribute } from './categories/category-attributes.service.js';
 import { ProductAttributeInputDto } from './dto/product-attribute-value.dto.js';
+import { lockCategoryAncestors } from './categories/category-locking.js';
 
 type DefinitionRow = { id: string; type: AttributeType; number_format: string | null };
 type ExistingValueRow = { attribute_definition_id: string };
@@ -56,6 +56,9 @@ export class ProductAttributeValuesService {
       const effective = await this.categoryAttributes.listEffectiveIncludingHidden(product.category_id, manager);
       const values = this.validateInputs(inputs, effective, await this.getDefinitions(manager, inputs));
       await this.validateActiveOptions(manager, values);
+      // The trigger takes FOR SHARE on attribute_definitions. Sorting these
+      // writes makes its implicit locks deterministic across concurrent saves.
+      values.sort((left, right) => left.attributeDefinitionId.localeCompare(right.attributeDefinitionId));
       for (const value of values) {
         await manager.query(
           `INSERT INTO product_attribute_values
@@ -133,6 +136,32 @@ export class ProductAttributeValuesService {
     productId: string,
     lock: boolean,
   ): Promise<{ id: string; category_id: string; status: string }> {
+    if (lock && executor instanceof EntityManager) {
+      const discovery = await executor.query(
+        `SELECT product.id, product.category_id, product.status, product.seller_id,
+          seller.user_id, seller.id AS seller_profile_id
+         FROM products product JOIN seller_profiles seller ON seller.id=product.seller_id
+         WHERE product.id=$1 AND seller.user_id=$2`,
+        [productId, userId],
+      ) as Array<{ id: string; category_id: string; status: string; seller_id: string; user_id: string; seller_profile_id: string }>;
+      if (!discovery[0]) throw new NotFoundException('Mahsulot topilmadi');
+      const sellers = await executor.query(
+        'SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE', [discovery[0].seller_profile_id],
+      ) as Array<{ id: string }>;
+      if (!sellers.length) throw new NotFoundException('Mahsulot topilmadi');
+      await lockCategoryAncestors(executor, [discovery[0].category_id]);
+      const locked = await executor.query(
+        `SELECT product.id, product.category_id, product.status, product.seller_id, seller.user_id
+         FROM products product JOIN seller_profiles seller ON seller.id=product.seller_id
+         WHERE product.id=$1 AND seller.user_id=$2 FOR UPDATE OF product`,
+        [productId, userId],
+      ) as Array<{ id: string; category_id: string; status: string; seller_id: string; user_id: string }>;
+      if (!locked[0]) throw new NotFoundException('Mahsulot topilmadi');
+      if (locked[0].category_id !== discovery[0].category_id || locked[0].seller_id !== discovery[0].seller_id) {
+        throw new ConflictException('Mahsulot yoki kategoriya parallel o‘zgardi; qayta urinib ko‘ring');
+      }
+      return locked[0];
+    }
     const rows = await executor.query(
       `SELECT product.id, product.category_id, product.status FROM products product
        JOIN seller_profiles seller ON seller.id = product.seller_id
@@ -147,8 +176,8 @@ export class ProductAttributeValuesService {
     const ids = [...new Set(inputs.map(({ attributeDefinitionId }) => attributeDefinitionId))];
     if (!ids.length) return new Map<string, DefinitionRow>();
     const rows = await manager.query(
-      'SELECT id, type, number_format FROM attribute_definitions WHERE id = ANY($1::uuid[])',
-      [ids],
+      'SELECT id, type, number_format FROM attribute_definitions WHERE id = ANY($1::uuid[]) ORDER BY id FOR SHARE',
+      [[...new Set(ids)].sort()],
     ) as DefinitionRow[];
     return new Map(rows.map((row) => [row.id, row]));
   }
@@ -210,8 +239,8 @@ export class ProductAttributeValuesService {
     if (!optionIds.length) return;
     const options = await manager.query(
       `SELECT id, attribute_definition_id FROM attribute_options
-       WHERE id = ANY($1::uuid[]) AND is_active = true`,
-      [[...new Set(optionIds)]],
+       WHERE id = ANY($1::uuid[]) AND is_active = true ORDER BY id FOR SHARE`,
+      [[...new Set(optionIds)].sort()],
     ) as Array<{ id: string; attribute_definition_id: string }>;
     const activeOptions = new Map(options.map((option) => [option.id, option.attribute_definition_id]));
     for (const value of values) {

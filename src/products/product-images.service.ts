@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException,
 } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
+import { lockCategoryAncestors } from './categories/category-locking.js';
 import { OBJECT_STORAGE, StoredObjectRejectedError } from '../modules/storage/storage.interface.js';
 import type { ObjectStorage } from '../modules/storage/storage.interface.js';
 import { ProductImage, ProductImageStatus } from './product-image.entity.js';
@@ -16,7 +17,7 @@ const UPLOAD_URL_TTL_SECONDS = 300;
 const MAX_PRODUCT_IMAGES = 10;
 const UPLOAD_INTENT_LIFETIME_MS = UPLOAD_URL_TTL_SECONDS * 1000;
 
-type ProductAccessRow = { id: string; status: ProductStatus; owner_user_id: string };
+type ProductAccessRow = { id: string; status: ProductStatus; owner_user_id: string; seller_id: string; category_id: string };
 type ImageRow = {
   id: string; product_id: string; object_key: string; content_type: string; size_bytes: number;
   checksum_sha256: string; alt_text: string | null; sort_order: number; is_primary: boolean;
@@ -296,14 +297,23 @@ export class ProductImagesService {
     return product;
   }
 
-  private async lockProduct(manager: import('typeorm').EntityManager, actorUserId: string, productId: string, admin: boolean) {
+  private async lockProduct(manager: EntityManager, actorUserId: string, productId: string, admin: boolean) {
+    const discovery = await manager.query(
+      `SELECT product.id, product.seller_id, product.category_id, product.status, seller.user_id AS owner_user_id
+       FROM products product JOIN seller_profiles seller ON seller.id=product.seller_id
+       WHERE product.id=$1`, [productId],
+    ) as ProductAccessRow[];
+    if (!discovery[0]) throw new NotFoundException('Mahsulot topilmadi');
+    if (!admin && discovery[0].owner_user_id !== actorUserId) throw new NotFoundException('Mahsulot topilmadi');
+    await manager.query('SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE', [discovery[0].seller_id]);
+    await lockCategoryAncestors(manager, [discovery[0].category_id]);
     const rows = await manager.query(
-      `SELECT product.id, product.status, seller.user_id AS owner_user_id
+      `SELECT product.id, product.seller_id, product.category_id, product.status, seller.user_id AS owner_user_id
        FROM products product JOIN seller_profiles seller ON seller.id=product.seller_id
        WHERE product.id=$1 FOR UPDATE OF product`, [productId],
     ) as ProductAccessRow[];
     const product = rows[0];
-    if (!product) throw new NotFoundException('Mahsulot topilmadi');
+    if (!product || product.seller_id !== discovery[0].seller_id || product.category_id !== discovery[0].category_id) throw new ConflictException('Mahsulot parallel o‘zgardi; qayta urinib ko‘ring');
     if (!admin && product.owner_user_id !== actorUserId) throw new NotFoundException('Mahsulot topilmadi');
     return product;
   }

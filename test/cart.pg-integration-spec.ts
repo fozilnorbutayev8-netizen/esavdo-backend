@@ -13,6 +13,8 @@ import { Product } from '../src/products/product.entity.js';
 import { ProductVariant } from '../src/products/product-variant.entity.js';
 import { ListProductsQueryDto } from '../src/products/dto/list-products-query.dto.js';
 import { ProductsService } from '../src/products/products.service.js';
+import { CategoryAttributesService } from '../src/products/categories/category-attributes.service.js';
+import { ProductAttributeValuesService } from '../src/products/product-attribute-values.service.js';
 import { CurrentUserLoader } from '../src/modules/auth/current-user-loader.service.js';
 import { JwtAuthGuard } from '../src/modules/auth/jwt-auth.guard.js';
 import { RolesGuard } from '../src/modules/roles/roles.guard.js';
@@ -135,18 +137,23 @@ describe('Cart PostgreSQL integration', () => {
     ) as Array<{ variant_id: string; quantity: number }>;
   }
 
-  it('fails closed for non-allowlisted targets and alternate connection settings', () => {
-    expect(() => assertCartTestDatabaseTarget({ ...CART_TEST_DATABASE_TARGET, database: 'production' })).toThrow(/outside the dedicated test allowlist/);
-    expect(() => assertCartTestDatabaseTarget({ ...CART_TEST_DATABASE_TARGET, port: 5432 })).toThrow(/outside the dedicated test allowlist/);
-    expect(() => assertSafeCartTestDataSourceOptions({ ...CART_TEST_DATABASE_TARGET, entities: [], url: 'postgres://elsewhere/db' } as never)).toThrow(/alternate or unsafe connection options/);
-    expect(() => assertSafeCartTestDataSourceOptions({ ...CART_TEST_DATABASE_TARGET, entities: [], extra: { connectionString: 'postgres://elsewhere/db' } } as never)).toThrow(/alternate or unsafe connection options/);
-  });
+  async function deadlockCount(): Promise<number> {
+    await dataSource.query('SELECT pg_stat_clear_snapshot()');
+    const rows = await dataSource.query(`SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()`) as Array<{ deadlocks: string | number }>;
+    return Number(rows[0]?.deadlocks ?? 0);
+  }
+
+  function productsService() {
+    return new ProductsService(dataSource, new ProductAttributeValuesService(dataSource, new CategoryAttributesService(dataSource)));
+  }
 
   it('applies migrations once, re-runs as a no-op, and Cart rollback leaves other schema intact', async () => {
     const firstRun = await dataSource.runMigrations({ transaction: 'all' });
     expect(firstRun).toEqual([]);
     await expect(dataSource.query(`SELECT to_regclass('public.carts') AS table_name`)).resolves.toEqual([{ table_name: 'carts' }]);
 
+    // Run this before tests create warehouse or movement rows. The inventory
+    // migration intentionally refuses rollback once inventory data exists.
     await dataSource.undoLastMigration({ transaction: 'all' });
     await dataSource.undoLastMigration({ transaction: 'all' });
     const tables = await dataSource.query(`
@@ -163,6 +170,96 @@ describe('Cart PostgreSQL integration', () => {
       CreateCarts1796230000000.name,
       'CreateWarehousesAndInventory1796240000000',
     ]);
+  });
+
+  it('keeps Cart updates ordered against Product and Variant updates', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const carts = new CartService(dataSource);
+    const products = productsService();
+    await carts.addItem(fixture.userId, fixture.variantId, 1);
+    const before = await deadlockCount();
+    await Promise.all([
+      products.updateVariantPrice(fixture.userId, fixture.productId, fixture.variantId, { priceUzs: 2500 }),
+      carts.updateItem(fixture.userId, fixture.variantId, 2),
+    ]);
+    expect(await deadlockCount()).toBe(before);
+    expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 2 }]);
+    const rows = await dataSource.query('SELECT price_uzs FROM product_variants WHERE id=$1', [fixture.variantId]) as Array<{ price_uzs: number }>;
+    expect(Number(rows[0].price_uzs)).toBe(2500);
+  });
+
+  it('keeps Product creation ordered against Cart operations', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    await dataSource.query('UPDATE seller_profiles SET product_limit=10, product_limit_unlimited=false WHERE id=$1', [fixture.sellerId]);
+    const carts = new CartService(dataSource);
+    const before = await deadlockCount();
+    const [created] = await Promise.all([
+      productsService().createProduct(fixture.userId, { categoryId: fixture.categoryId, name: 'Concurrent product', priceUzs: 1200, stock: 4 }),
+      carts.addItem(fixture.userId, fixture.variantId, 1),
+    ]);
+    expect(created.id).toBeTruthy();
+    expect(await deadlockCount()).toBe(before);
+    expect(await cartRows(fixture.userId)).toHaveLength(1);
+  });
+
+  it('keeps inventory adjustment ordered against Product update and preserves ledger balance', async () => {
+    const fixture = await createCatalogFixture();
+    const warehouseId = await createWarehouse(fixture.sellerId);
+    await dataSource.query(`UPDATE product_variants SET inventory_source='warehouse' WHERE id=$1`, [fixture.variantId]);
+    const inventory = new InventoryService(dataSource);
+    await inventory.adjustInventory(fixture.userId, warehouseId, { variantId: fixture.variantId, quantityDelta: 10, reason: 'opening stock', idempotencyKey: `opening-${randomUUID()}` });
+    const before = await deadlockCount();
+    await Promise.all([
+      inventory.adjustInventory(fixture.userId, warehouseId, { variantId: fixture.variantId, quantityDelta: 2, reason: 'parallel adjustment', idempotencyKey: `adjust-${randomUUID()}` }),
+      productsService().updateVariantPrice(fixture.userId, fixture.productId, fixture.variantId, { priceUzs: 3100 }),
+    ]);
+    expect(await deadlockCount()).toBe(before);
+    const balances = await dataSource.query(`SELECT wi.on_hand_quantity,COALESCE(sum(m.quantity_delta),0) AS ledger FROM warehouse_inventories wi JOIN inventory_movements m USING (warehouse_id,variant_id) WHERE wi.warehouse_id=$1 AND wi.variant_id=$2 GROUP BY wi.on_hand_quantity`, [warehouseId, fixture.variantId]) as Array<{ on_hand_quantity: number; ledger: number }>;
+    expect(Number(balances[0].on_hand_quantity)).toBe(12);
+    expect(Number(balances[0].ledger)).toBe(12);
+  });
+
+  it('keeps inventory transfer atomic against a concurrent adjustment', async () => {
+    const fixture = await createCatalogFixture();
+    const source = await createWarehouse(fixture.sellerId, 'Transfer source');
+    const destination = await createWarehouse(fixture.sellerId, 'Transfer destination');
+    await dataSource.query(`UPDATE product_variants SET inventory_source='warehouse' WHERE id=$1`, [fixture.variantId]);
+    const inventory = new InventoryService(dataSource);
+    await inventory.adjustInventory(fixture.userId, source, { variantId: fixture.variantId, quantityDelta: 10, reason: 'opening stock', idempotencyKey: `opening-${randomUUID()}` });
+    const before = await deadlockCount();
+    await Promise.all([
+      inventory.transferInventory(fixture.userId, source, { destinationWarehouseId: destination, variantId: fixture.variantId, quantity: 4, reason: 'parallel transfer', idempotencyKey: `transfer-${randomUUID()}` }),
+      inventory.adjustInventory(fixture.userId, source, { variantId: fixture.variantId, quantityDelta: 2, reason: 'parallel adjustment', idempotencyKey: `adjust-${randomUUID()}` }),
+    ]);
+    expect(await deadlockCount()).toBe(before);
+    const rows = await dataSource.query(`SELECT wi.on_hand_quantity,COALESCE(sum(m.quantity_delta),0) AS ledger FROM warehouse_inventories wi JOIN inventory_movements m USING (warehouse_id,variant_id) WHERE wi.variant_id=$1 GROUP BY wi.warehouse_id,wi.on_hand_quantity ORDER BY wi.warehouse_id`, [fixture.variantId]) as Array<{ on_hand_quantity: number; ledger: number }>;
+    expect(rows.map((row) => Number(row.on_hand_quantity)).sort((a, b) => a - b)).toEqual([4, 8]);
+    expect(rows.every((row) => Number(row.on_hand_quantity) === Number(row.ledger))).toBe(true);
+  });
+
+  it('serializes Category attribute configuration with Product attribute writes', async () => {
+    const fixture = await createCatalogFixture();
+    await dataSource.query(`UPDATE products SET status='draft' WHERE id=$1`, [fixture.productId]);
+    const definitionId = randomUUID();
+    await dataSource.query(`INSERT INTO attribute_definitions (id,key,type) VALUES ($1,$2,'text')`, [definitionId, `lock_${randomUUID().replaceAll('-', '')}`]);
+    await dataSource.query(`INSERT INTO category_attributes (category_id,attribute_definition_id,is_required) VALUES ($1,$2,false)`, [fixture.categoryId, definitionId]);
+    const attrs = new CategoryAttributesService(dataSource);
+    const productAttrs = new ProductAttributeValuesService(dataSource, attrs);
+    const before = await deadlockCount();
+    await Promise.all([
+      attrs.update(fixture.categoryId, definitionId, { isRequired: true }),
+      productAttrs.save(fixture.userId, fixture.productId, [{ attributeDefinitionId: definitionId, value: 'locked' }]),
+    ]);
+    expect(await deadlockCount()).toBe(before);
+    const values = await dataSource.query(`SELECT text_value FROM product_attribute_values WHERE product_id=$1 AND attribute_definition_id=$2`, [fixture.productId, definitionId]) as Array<{ text_value: string }>;
+    expect(values).toEqual([{ text_value: 'locked' }]);
+  });
+
+  it('fails closed for non-allowlisted targets and alternate connection settings', () => {
+    expect(() => assertCartTestDatabaseTarget({ ...CART_TEST_DATABASE_TARGET, database: 'production' })).toThrow(/outside the dedicated test allowlist/);
+    expect(() => assertCartTestDatabaseTarget({ ...CART_TEST_DATABASE_TARGET, port: 5432 })).toThrow(/outside the dedicated test allowlist/);
+    expect(() => assertSafeCartTestDataSourceOptions({ ...CART_TEST_DATABASE_TARGET, entities: [], url: 'postgres://elsewhere/db' } as never)).toThrow(/alternate or unsafe connection options/);
+    expect(() => assertSafeCartTestDataSourceOptions({ ...CART_TEST_DATABASE_TARGET, entities: [], extra: { connectionString: 'postgres://elsewhere/db' } } as never)).toThrow(/alternate or unsafe connection options/);
   });
 
   it('enforces ownership FK, unique cart, item FK/unique constraints, and quantity range', async () => {

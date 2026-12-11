@@ -7,6 +7,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import { CategoryTranslation } from './category-translation.entity.js';
 import { Category } from './category.entity.js';
 import { CATEGORY_LOCALES, CategoryLocale } from './category-locale.js';
+import { lockCategoryAncestors } from './category-locking.js';
 
 export interface CategoryTranslationInput {
   name: string;
@@ -33,6 +34,7 @@ export class CategoriesService {
     return this.dataSource.transaction(async (manager) => {
       let parent: Category | null = null;
       if (input.parentId) {
+        await lockCategoryAncestors(manager, [input.parentId]);
         parent = await manager
           .getRepository(Category)
           .findOneBy({ id: input.parentId });
@@ -111,6 +113,15 @@ export class CategoriesService {
     return this.dataSource.transaction(async (manager) => {
       const categoryRepository = manager.getRepository(Category);
       const translationRepository = manager.getRepository(CategoryTranslation);
+      const initial = await manager.query(
+        'SELECT id, parent_id FROM categories WHERE id=$1', [id],
+      ) as Array<{ id: string; parent_id: string | null }>;
+      if (!initial[0]) throw new NotFoundException('Kategoriya topilmadi');
+      await lockCategoryAncestors(manager, [
+        id,
+        ...(initial[0].parent_id ? [initial[0].parent_id] : []),
+        ...(input.parentId ? [input.parentId] : []),
+      ]);
       const category = await categoryRepository.findOne({
         where: { id },
         relations: { translations: true, parent: true },
@@ -169,10 +180,11 @@ export class CategoriesService {
   }
 
   private async setActive(id: string, isActive: boolean): Promise<void> {
-    const result = await this.dataSource
-      .getRepository(Category)
-      .update({ id }, { isActive });
-    if (!result.affected) throw new NotFoundException('Kategoriya topilmadi');
+    await this.dataSource.transaction(async (manager) => {
+      await lockCategoryAncestors(manager, [id]);
+      const result = await manager.getRepository(Category).update({ id }, { isActive });
+      if (!result.affected) throw new NotFoundException('Kategoriya topilmadi');
+    });
   }
 
   private async getByIdWithManager(manager: EntityManager, id: string): Promise<Category> {

@@ -5,6 +5,7 @@ import {
 import { DataSource, EntityManager, Not } from 'typeorm';
 import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../modules/sellers/seller-profile.entity.js';
 import { Category } from './categories/category.entity.js';
+import { lockCategoryAncestors } from './categories/category-locking.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { CreateProductVariantDto } from './dto/create-product-variant.dto.js';
 import {
@@ -55,6 +56,7 @@ export class ProductsService {
   async createProduct(userId: string, input: CreateProductDto) {
     return this.dataSource.transaction(async (manager) => {
       const seller = await this.getWritableSeller(manager, userId);
+      const categoryLocks = await lockCategoryAncestors(manager, [input.categoryId], true);
       const productCount = await manager.getRepository(Product).count({
         where: { seller: { id: seller.id }, status: Not(ProductStatus.ARCHIVED) },
       });
@@ -63,6 +65,9 @@ export class ProductsService {
       }
       const category = await manager.getRepository(Category).findOneBy({ id: input.categoryId, isActive: true });
       if (!category) throw new NotFoundException('Faol kategoriya topilmadi');
+      if (!categoryLocks.has(category.id.toLowerCase())) {
+        throw new ConflictException('Kategoriya daraxti parallel o‘zgardi; qayta urinib ko‘ring');
+      }
 
       const productRepository = manager.getRepository(Product);
       const product = await productRepository.save(productRepository.create({
@@ -194,12 +199,14 @@ export class ProductsService {
   async submitForReview(userId: string, productId: string) {
     return this.dataSource.transaction(async (manager) => {
       const seller = await this.getWritableSeller(manager, userId);
+      const lockedCategoryId = await this.lockProductCategory(manager, productId, seller.id);
       const product = await manager.getRepository(Product).findOne({
         where: { id: productId, seller: { id: seller.id } },
         relations: { category: true },
         lock: { mode: 'pessimistic_write' },
       });
       if (!product) throw new NotFoundException('Mahsulot topilmadi');
+      if (product.categoryId !== lockedCategoryId) throw new ConflictException('Mahsulot kategoriyasi parallel o‘zgardi; qayta urinib ko‘ring');
       if (![ProductStatus.DRAFT, ProductStatus.REJECTED].includes(product.status)) {
         throw new ConflictException('Mahsulot moderatsiyaga yuborish holatida emas');
       }
@@ -346,10 +353,8 @@ export class ProductsService {
   }
 
   private async getWritableSeller(manager: EntityManager, userId: string): Promise<SellerProfile> {
-    const seller = await manager.getRepository(SellerProfile).findOne({
-      where: { user: { id: userId } },
-      lock: { mode: 'pessimistic_write' },
-    });
+    const rows = await manager.query('SELECT id FROM seller_profiles WHERE user_id=$1 FOR UPDATE', [userId]) as Array<{ id: string }>;
+    const seller = rows[0] ? await manager.getRepository(SellerProfile).findOneBy({ id: rows[0].id }) : null;
     if (!seller || seller.approvalStatus !== SellerApprovalStatus.APPROVED ||
       seller.sellerStatus !== SellerAccountStatus.ACTIVE || seller.archivedAt !== null) {
       throw new ForbiddenException('Tasdiqlangan va faol seller profili talab qilinadi');
@@ -358,11 +363,13 @@ export class ProductsService {
   }
 
   private async getOperationallyEditableProduct(manager: EntityManager, productId: string, sellerId: string) {
+    const categoryId = await this.lockProductCategory(manager, productId, sellerId);
     const product = await manager.getRepository(Product).findOne({
       where: { id: productId, seller: { id: sellerId } },
       lock: { mode: 'pessimistic_write' },
     });
     if (!product) throw new NotFoundException('Mahsulot topilmadi');
+    if (product.categoryId !== categoryId) throw new ConflictException('Mahsulot kategoriyasi parallel o‘zgardi; qayta urinib ko‘ring');
     if (![ProductStatus.DRAFT, ProductStatus.REJECTED, ProductStatus.APPROVED].includes(product.status)) {
       throw new ConflictException('Mahsulotning joriy holatida narx, zaxira yoki ichki kodni yangilab bo‘lmaydi');
     }
@@ -370,15 +377,33 @@ export class ProductsService {
   }
 
   private async getDirectlyEditableProduct(manager: EntityManager, productId: string, sellerId: string) {
+    const categoryId = await this.lockProductCategory(manager, productId, sellerId);
     const product = await manager.getRepository(Product).findOne({
       where: { id: productId, seller: { id: sellerId } },
       lock: { mode: 'pessimistic_write' },
     });
     if (!product) throw new NotFoundException('Mahsulot topilmadi');
+    if (product.categoryId !== categoryId) throw new ConflictException('Mahsulot kategoriyasi parallel o‘zgardi; qayta urinib ko‘ring');
     if (product.status !== ProductStatus.DRAFT && product.status !== ProductStatus.REJECTED) {
       throw new ConflictException('Mahsulot moderatsiyada yoki tasdiqlangan; o‘zgarishlar revision orqali yuboriladi');
     }
     return product;
+  }
+
+  private async lockProductCategory(manager: EntityManager, productId: string, sellerId: string): Promise<string> {
+    const discovery = await manager.query(
+      'SELECT category_id, seller_id FROM products WHERE id=$1', [productId],
+    ) as Array<{ category_id: string; seller_id: string }>;
+    if (!discovery[0] || discovery[0].seller_id !== sellerId) throw new NotFoundException('Mahsulot topilmadi');
+    await lockCategoryAncestors(manager, [discovery[0].category_id]);
+    const current = await manager.query(
+      'SELECT category_id, seller_id FROM products WHERE id=$1 FOR UPDATE', [productId],
+    ) as Array<{ category_id: string; seller_id: string }>;
+    if (!current[0] || current[0].seller_id !== sellerId) throw new NotFoundException('Mahsulot topilmadi');
+    if (current[0].category_id !== discovery[0].category_id) {
+      throw new ConflictException('Mahsulot kategoriyasi parallel o‘zgardi; qayta urinib ko‘ring');
+    }
+    return current[0].category_id;
   }
 
   private createSku(): string {

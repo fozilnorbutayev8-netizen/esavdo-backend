@@ -22,7 +22,11 @@ import { CreateCarts1796230000000 } from '../src/database/migrations/17962300000
 import { CreateWarehousesAndInventory1796240000000 } from '../src/database/migrations/1796240000000-CreateWarehousesAndInventory.js';
 import { AddRolesAndPermissions1795894739297 } from '../src/database/migrations/1795894739297-AddRolesAndPermissions.js';
 import { CreateProductsAndVariants1796070000000 } from '../src/database/migrations/1796070000000-CreateProductsAndVariants.js';
+import { CreateAttributesAndTranslations1796050000000 } from '../src/database/migrations/1796050000000-CreateAttributesAndTranslations.js';
+import { CreateCategoryAttributes1796060000000 } from '../src/database/migrations/1796060000000-CreateCategoryAttributes.js';
+import { CreateProductAttributeValues1796080000000 } from '../src/database/migrations/1796080000000-CreateProductAttributeValues.js';
 import { AddProductReviewMetadata1796110000000 } from '../src/database/migrations/1796110000000-AddProductReviewMetadata.js';
+import { ArchiveProductAttributeValues1796120000000 } from '../src/database/migrations/1796120000000-ArchiveProductAttributeValues.js';
 import { CreateCategoriesAndTranslations1796030000000 } from '../src/database/migrations/1796030000000-CreateCategoriesAndTranslations.js';
 import { CreateSellerProfiles1796012769000 } from '../src/database/migrations/1796012769000-CreateSellerProfiles.js';
 import { AddPasswordSetupToken1795789822572 } from '../src/database/migrations/1795789822572-AddPasswordSetupToken.js';
@@ -195,6 +199,36 @@ export function assertCartTestContainer(): void {
 }
 
 function createCartTestDataSource(): DataSource {
+  const migrations = [
+    CreateUsers1795789822571,
+    AddPasswordSetupToken1795789822572,
+    AddRolesAndPermissions1795894739297,
+    CreateSellerProfiles1796012769000,
+    CreateCategoriesAndTranslations1796030000000,
+    CreateAttributesAndTranslations1796050000000,
+    CreateCategoryAttributes1796060000000,
+    CreateProductsAndVariants1796070000000,
+    CreateProductAttributeValues1796080000000,
+    AddProductReviewMetadata1796110000000,
+    ArchiveProductAttributeValues1796120000000,
+    CreateCarts1796230000000,
+    CreateWarehousesAndInventory1796240000000,
+  ];
+  let previousTimestamp = 0;
+  const seenTimestamps = new Set<number>();
+  for (const migration of migrations) {
+    if (typeof migration !== 'function' || typeof migration.prototype?.up !== 'function') {
+      throw new Error('Refusing Cart PostgreSQL tests: migration entry is not a migration class constructor');
+    }
+    const timestampText = migration.name.match(/(\d{13})$/)?.[1];
+    const timestamp = Number(timestampText);
+    if (!timestampText || !Number.isSafeInteger(timestamp) || seenTimestamps.has(timestamp) || timestamp <= previousTimestamp) {
+      throw new Error(`Refusing Cart PostgreSQL tests: invalid, duplicate, or unordered migration ${migration.name}`);
+    }
+    seenTimestamps.add(timestamp);
+    previousTimestamp = timestamp;
+  }
+
   const options: PostgresOptions = {
     ...CART_TEST_DATABASE_TARGET,
     // Include product entity metadata so PostgreSQL integration tests can run ProductsService transactions.
@@ -203,17 +237,7 @@ function createCartTestDataSource(): DataSource {
       Category, CategoryTranslation, CategoryAttribute, AttributeDefinition, AttributeTranslation,
       AttributeOption, AttributeOptionTranslation, Product, ProductVariant, ProductAttributeValue, ProductImage,
     ],
-    migrations: [
-      CreateUsers1795789822571,
-      AddPasswordSetupToken1795789822572,
-      AddRolesAndPermissions1795894739297,
-      CreateSellerProfiles1796012769000,
-      CreateCategoriesAndTranslations1796030000000,
-      CreateProductsAndVariants1796070000000,
-      AddProductReviewMetadata1796110000000,
-      CreateCarts1796230000000,
-      CreateWarehousesAndInventory1796240000000,
-    ],
+    migrations,
     migrationsRun: false,
     synchronize: false,
     dropSchema: false,

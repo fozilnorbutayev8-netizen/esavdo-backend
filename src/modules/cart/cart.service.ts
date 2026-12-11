@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { ProductStatus } from '../../products/product.entity.js';
+import { lockCategoryAncestors } from '../../products/categories/category-locking.js';
 
 const MAX_QUANTITY = 99;
 const MAX_DISTINCT_ITEMS = 100;
@@ -99,13 +100,12 @@ export class CartService {
   async addItem(userId: string, variantId: string, quantity: number): Promise<CartResponse> {
     return this.dataSource.transaction(async (manager) => {
       const cartId = await this.lockOrCreateCart(manager, userId);
-      const variant = await this.lockVariant(manager, variantId);
-      if (!variant) throw new NotFoundException('Variant topilmadi');
-
       const existing = await manager.query(
         'SELECT "id", "quantity" FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2 FOR UPDATE',
         [cartId, variantId],
       ) as Array<{ id: string; quantity: number }>;
+      const variant = await this.lockVariantAfterCartRows(manager, variantId);
+      if (!variant) throw new NotFoundException('Variant topilmadi');
       const newQuantity = (existing[0]?.quantity ?? 0) + quantity;
       if (newQuantity > MAX_QUANTITY) {
         throw new ConflictException('Savatdagi miqdor 99 tadan oshmasligi kerak');
@@ -144,7 +144,7 @@ export class CartService {
       ) as Array<{ id: string }>;
       if (!existing.length) throw new NotFoundException('Savat elementi topilmadi');
 
-      const variant = await this.lockVariant(manager, variantId);
+      const variant = await this.lockVariantAfterCartRows(manager, variantId);
       if (!variant) throw new NotFoundException('Variant topilmadi');
       if (variant.stock < quantity) {
         throw new ConflictException('Ombordagi mavjud miqdor yetarli emas');
@@ -162,6 +162,10 @@ export class CartService {
       const cart = await this.lockExistingCartOrNull(manager, userId);
       if (!cart) return;
       await manager.query(
+        'SELECT "id" FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2 ORDER BY "id" FOR UPDATE',
+        [cart.id, variantId],
+      );
+      await manager.query(
         'DELETE FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2',
         [cart.id, variantId],
       );
@@ -172,7 +176,13 @@ export class CartService {
     await this.dataSource.transaction(async (manager) => {
       const cart = await this.lockExistingCartOrNull(manager, userId);
       if (!cart) return;
-      await manager.query('DELETE FROM "cart_items" WHERE "cart_id" = $1', [cart.id]);
+      const items = await manager.query(
+        'SELECT "id" FROM "cart_items" WHERE "cart_id" = $1 ORDER BY "id" FOR UPDATE',
+        [cart.id],
+      ) as Array<{ id: string }>;
+      if (items.length) {
+        await manager.query('DELETE FROM "cart_items" WHERE "id" = ANY($1::uuid[])', [items.map((row) => row.id)]);
+      }
     });
   }
 
@@ -202,18 +212,38 @@ export class CartService {
     return rows[0] ?? null;
   }
 
-  private async lockVariant(manager: EntityManager, variantId: string): Promise<VariantRow | null> {
-    // Product mutations lock product before changing its variant. Keep the same
-    // lock order so cart reads do not deadlock with seller price/stock updates.
-    const productRows = await manager.query(
-      `SELECT product."id"
-      FROM "product_variants" variant
-      INNER JOIN "products" product ON product."id" = variant."product_id"
-      WHERE variant."id" = $1
-      FOR UPDATE OF product`,
+  private async lockVariantAfterCartRows(manager: EntityManager, variantId: string): Promise<VariantRow | null> {
+    const discovery = await manager.query(
+      `SELECT variant."id" AS variant_id, product."id" AS product_id,
+        product."seller_id", product."category_id"
+       FROM "product_variants" variant
+       JOIN "products" product ON product."id"=variant."product_id"
+       WHERE variant."id"=$1`,
       [variantId],
+    ) as Array<{ variant_id: string; product_id: string; seller_id: string; category_id: string }>;
+    const target = discovery[0];
+    if (!target) return null;
+
+    // Cart/CartItem are already locked. Take the seller before Category/Product
+    // so no cart transaction can hold Product while waiting on SellerProfile.
+    const sellers = await manager.query(
+      `SELECT "id" FROM "seller_profiles" WHERE "id"=$1 FOR UPDATE`,
+      [target.seller_id],
     ) as Array<{ id: string }>;
-    if (!productRows.length) return null;
+    if (!sellers.length) return null;
+    await lockCategoryAncestors(manager, [target.category_id]);
+    const products = await manager.query(
+      `SELECT "id", "seller_id", "category_id" FROM "products" WHERE "id"=$1 FOR UPDATE`,
+      [target.product_id],
+    ) as Array<{ id: string; seller_id: string; category_id: string }>;
+    if (!products[0] || products[0].seller_id !== target.seller_id || products[0].category_id !== target.category_id) {
+      throw new ConflictException('Mahsulot yoki kategoriya parallel o‘zgardi; qayta urinib ko‘ring');
+    }
+    const variants = await manager.query(
+      `SELECT "id" FROM "product_variants" WHERE "id"=$1 AND "product_id"=$2 FOR UPDATE`,
+      [variantId, target.product_id],
+    ) as Array<{ id: string }>;
+    if (!variants.length) return null;
 
     const rows = await manager.query(
       `SELECT variant."id", variant."name" AS variant_name,
@@ -226,9 +256,8 @@ export class CartService {
       FROM "product_variants" variant
       INNER JOIN "products" product ON product."id" = variant."product_id"
       INNER JOIN "seller_profiles" seller ON seller."id" = product."seller_id"
-      INNER JOIN "categories" category ON category."id" = product."category_id"
       WHERE variant."id" = $1
-      FOR UPDATE OF variant, seller, category`,
+      `,
       [variantId],
     ) as VariantRow[];
     return rows[0] ?? null;
