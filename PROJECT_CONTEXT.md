@@ -1,6 +1,6 @@
 # eSavdo — PROJECT CONTEXT
 
-**Oxirgi yangilanish:** 2026-11-30
+**Oxirgi yangilanish:** 2026-12-11
 
 ## 1. Loyiha haqida
 
@@ -54,7 +54,7 @@ Asosiy fayllar:
 - src/modules/sellers/sellers.controller.ts
 - src/modules/sellers/dto/
 
-`SellerProfile` `User` bilan eager bo‘lmagan one-to-one aloqaga ega. Autentifikatsiyadan o‘tgan foydalanuvchi (buyer bo‘lsa ham) JWT `sub` orqali `POST /sellers/profile/apply` bilan ariza yuborishi va `GET /sellers/profile/me` orqali o‘z profilini ko‘rishi mumkin. Ariza seller rolini bermaydi. Rad etilgan ariza qayta topshirilganda shu yozuv yangilanib, joriy review maydonlari tozalanadi; alohida review tarixi hozir saqlanmaydi. `SellerAccessGuard` seller roli bilan birga tasdiqlangan, faol va arxivlanmagan profilni talab qiladi. ProductsModule’da seller action endpoint hozir mavjud emas, shu sababli guard kelajakdagi himoyalangan seller route’lari uchun eksport qilinadi. Profil jadvali migration’i database’ga hali qo‘llanmagan. Admin tasdiqlash/rad etish, bloklash va limitlarni boshqarish endpointlari mavjud emas.
+`SellerProfile` `User` bilan eager bo‘lmagan one-to-one aloqaga ega. Autentifikatsiyadan o‘tgan foydalanuvchi (buyer bo‘lsa ham) JWT `sub` orqali `POST /sellers/profile/apply` bilan ariza yuborishi va `GET /sellers/profile/me` orqali o‘z profilini ko‘rishi mumkin. Ariza seller rolini bermaydi. Rad etilgan ariza qayta topshirilganda shu yozuv yangilanib, joriy review maydonlari tozalanadi; alohida review tarixi hozir saqlanmaydi. `SellerAccessGuard` seller roli bilan birga tasdiqlangan, faol va arxivlanmagan profilni talab qiladi; `ProductsController` seller product/variant/attribute action’larini shu guard bilan himoya qiladi. Admin tasdiqlash/rad etish, bloklash, limit boshqaruvi va approval bilan seller-role berishni atomik bog‘lash hali mavjud emas. Migration holati §5’dagi 2026-11-30 snapshot’iga tegishli.
 
 ### UsersModule
 
@@ -145,7 +145,7 @@ Boshlang‘ich rollar: buyer, seller, courier, service_provider, advertiser, adm
 - Birinchi admin uchun yo‘riqnoma: docs/roles-bootstrap.md.
 - Birinchi administrator tayinlangan; maxfiylik uchun uning shaxsiy identifikatorlari bu hujjatda berilmaydi. Unda admin va buyer rollari bor.
 
-## 5. Migrations holati
+## 5. Migrations holati (2026-11-30 dagi tasdiqlangan snapshot)
 
 Foydalanuvchi tasdig‘iga ko‘ra, quyidagi migrations PostgreSQL’da muvaffaqiyatli bajarilgan:
 
@@ -157,7 +157,7 @@ Seller profile uchun `CreateSellerProfiles1796012769000` migration’i yaratildi
 
 Roles migration mavjud user qatorlarini o‘chirmaydi va mavjud foydalanuvchilarga buyer rolini biriktiradi.
 
-## 6. Tekshiruvlar va tasdiqlangan holat
+## 6. Tekshiruvlar va tasdiqlangan holat (2026-11-30 snapshot)
 
 2026-11-30 dagi tekshiruv natijalari:
 
@@ -175,17 +175,18 @@ Seller profile migration’i uchun `up`/`down` yo‘llari mock `QueryRunner` bil
 - OTP tasdiqlash, parol o‘rnatish va login oqimi muvaffaqiyatli tekshirilgan.
 - Tekshiruvlarda haqiqiy SMS yuborilmagan.
 
-## 7. Amalga oshirilmagan ishlar
+## 7. Amalga oshirilmagan ishlar va joriy implementatsiya holati
 
 - SellerProfile ariza yuborish va o‘z profilini ko‘rish endpointlari hamda seller action’lari uchun `SellerAccessGuard` mavjud; admin tasdiqlashi/rad etishi, tasdiq bilan role berishni atomik bog‘lash, bloklash, limit boshqaruvi va audit hali ishlab chiqilmagan.
-- Products, Categories, Cart, Orders, delivery, payments, returns, seller wallet, shop, reviews va boshqa biznes modullari hali ishlab chiqilmagan.
+- Products/Categories, Cart va Inventory/Warehouse asosiy backend yo‘llari mavjud. Phase 1 global lock protocol Cart, Product/Variant, Category/attribute, Product revision/image va Inventory/Warehouse writer’lariga qo‘llangan; aniq fayllar va lock tartibi §8.10 da.
+- Checkout, ParentOrder/SellerOrder, payment/refund, reservation, shipment/delivery, returns, seller wallet/payout, shop/reviews va tegishli worker’lar hali implementatsiya qilinmagan.
 - To‘liq frontend va admin panel tayyor emas.
 - Eskiz yoki PlayMobile haqiqiy SMS adapteri tanlanmagan va ulanmagan.
 - Quyidagi biznes talablar rejalashtirilgan; ularni ishlayotgan funksiya deb hisoblama.
 
 ## 8. Business modullari — Agreed Requirements (Planned)
 
-**Holati:** Ushbu bo‘limdagi bandlar kelishilgan rejalashtirilgan talablar. Ular hozircha amaldagi backend funksiyalari yoki bajarilgan modullar degani emas.
+**Holati:** Bu bo‘lim biznes talablari va kelajakdagi funksional scope’ni belgilaydi. Products/Categories, Cart va Inventory/Warehouse’ning ayrim yo‘llari implementatsiya qilingan; bu talablarning barchasi bajarilganini anglatmaydi. Checkout/Order/Reservation talablari rejalashtirilgan.
 
 ### 8.1 Rollar va ruxsatlar
 
@@ -295,7 +296,7 @@ Seller profile migration’i uchun `up`/`down` yo‘llari mock `QueryRunner` bil
 
 ### 8.8 Ombor, inventar va zaxira
 
-- Arxitektura chegaralari: `ProductsModule` mahsulot, variant, kategoriya va atributlarni; `WarehousesModule` omborlar, manzillar va ombor xodimlarini; `InventoryModule` zaxira, kirim-chiqim, inventarizatsiya va omborlararo ko‘chirishni boshqaradi. Hozircha mavjud bo‘lmagan `WarehousesModule` va `InventoryModule` implementatsiya qilinmagan deb hisoblanadi. Products ombor/zaxira bilan belgilangan service/API interfeyslari orqali integratsiya qilinadi.
+- Arxitektura chegaralari: mavjud `ProductsModule` mahsulot, variant, kategoriya va atributlarni; mavjud `InventoryModule` warehouse CRUD, inventory balance, adjustment, transfer va legacy cutover yo‘llarini boshqaradi. Alohida `WarehousesModule`, ombor xodimlarini biriktirish va Order/Reservation bilan stock integratsiyasi hali yo‘q. Products va Inventory yo‘llaridagi Phase 1 lock tartibi §8.10 da qayd etilgan.
 - Seller bir nechta omborga ega bo‘lishi mumkin. Ombor nomi va manzili saqlanadi; mas’ul ombor xodimlari tayinlanishi mumkin.
 - Ombor xodimi faqat o‘ziga biriktirilgan omborni boshqaradi.
 - Haqiqiy zaxiraning yagona manbasi variant va ombor kesimidagi qoldiqdir. Mahsulotning umumiy zaxirasi shu qoldiqlar yig‘indisidan olinadi.
@@ -319,9 +320,19 @@ Seller profile migration’i uchun `up`/`down` yo‘llari mock `QueryRunner` bil
 - Promo-kod foiz yoki qat’iy summa chegirmasi beradi; amal qilish boshlanishi/tugashi va tegishli mahsulot/kategoriyalar belgilanadi. Admin umumiy foydalanish limitini va har bir mijoz uchun limitni belgilay oladi. Limit tugasa promo-kod ishlamaydi; parallel so‘rovlarda limit oshib ketmasligi ta’minlanadi.
 - Seller chegirmasi va promo-kod birga ishlashi mumkin: avval mahsulot chegirmasi, keyin promo-kod qo‘llanadi.
 - Buyurtma yaratilgan paytdagi narx snapshot sifatida saqlanadi. Refundda chegirmalar tegishli mahsulot summalariga mutanosib hisoblanadi.
-- Komissiya mijozda qolgan mahsulotlar qiymatidan hisoblanadi; qaytarilgan mahsulot komissiyasi bekor qilinadi va seller balansi qayta hisoblanadi. Yakuniy komissiya summasi butun so‘mga pastga yaxlitlanadi (floor); oraliq hisoblarda yaxlitlash qilinmaydi.
+- Komissiya stavkasi checkout vaqtida snapshot qilinadi. Commission base va refund reversal formulasi tasdiqlanmaguncha `TBD`; tegishli hisob-kitob/payout funksiyalari o‘chiq turadi. Yakuniy floor va oraliq yaxlitlash qoidalari [`ORDER_CHECKOUT_SPEC.md`](ORDER_CHECKOUT_SPEC.md) bilan belgilanadi.
 
 ### 8.10 Savat va checkout
+
+**Normativ Order/Checkout texnik qarorlari:** batafsil entity, lifecycle, idempotency, inventory reservation va API kontrakti [`ORDER_CHECKOUT_SPEC.md`](ORDER_CHECKOUT_SPEC.md) da yuritiladi. Bu planned section’dagi eski Order/Checkout bandlari bilan farq bo‘lsa, tasdiqlangan yangi qarorlar quyidagicha: commission rate checkout vaqtida snapshot qilinadi; ParentOrder uchun bitta to‘liq payment majburiyati bor (split/partial capture yig‘ish v1 scope’ida yo‘q); seller’ning dastlabki javob muddati 30 minut. Bu qoidalar qayta ochilmaydi. Spec’dagi `TBD`lar tasdiqlangan qaror emas.
+
+**Normativ global lock order:** Idempotency → Cart → CartItems → existing ParentOrder/payment/refund aggregates → SellerProfile → SellerOrder/OrderItem child aggregates if applicable → Warehouse → Category → Product → Product child/Variant → InventoryBalance → Reservation → Ledger/Outbox. Har class ichida ID’lar dedupe qilinib ascending tartibda lock qilinadi; ishlatilmaydigan class skip qilinadi, orqaga qaytilmaydi. Category Product’dan oldin olinadi, chunki Product FK validation implicit Category key-share lock olishi mumkin. FK, unique-index, trigger va cascade lock effects’lari ham lock graph’ga kiradi.
+
+**Phase 1 source holati:** Cart writer’lari Cart → CartItem → SellerProfile → Category ancestor → Product → Variant tartibida; Product/Catalog writer’lari SellerProfile → Category ancestor → Product → child tartibida; Inventory balance writer’lari idempotency claim → Warehouse (multi-row sort bilan) → Category ancestor → Product → Variant → InventoryBalance → Movement tartibida ishlaydi. `migrateLegacyStock()` deterministic opening idempotency key’larini birinchi oladi, keyin SellerProfile → Warehouse → sorted Category/Product/Variant/Balance yo‘lidan boradi. Category ancestor helper reparent race’ni qayta tekshiradi; category attribute yozuvlari va Product attribute validation bir Category lock class’da serializatsiya qilinadi.
+
+Phase 1 fayllari: `src/modules/cart/cart.service.ts`, `src/modules/inventory/inventory.service.ts`, `src/products/products.service.ts`, `src/products/product-revisions.service.ts`, `src/products/product-images.service.ts`, `src/products/product-attribute-values.service.ts`, `src/products/categories/categories.service.ts`, `src/products/categories/category-attributes.service.ts`, `src/products/categories/category-locking.ts`; PostgreSQL test coverage/setup `test/cart.pg-integration-spec.ts` va `test/cart-test-data-source.ts` da. To‘liq normativ algoritm [`ORDER_CHECKOUT_SPEC.md`](ORDER_CHECKOUT_SPEC.md) §6.3/§22.2’da. Checkout/Reservation/order writer’lari hali yo‘q; PostgreSQL integration runtime tasdig‘i Docker mavjud muhitda bajarilishi kerak.
+
+**Lock protocol auditi va implementatsiya rejasi:** [`LOCK_PROTOCOL_IMPLEMENTATION_PLAN.md`](LOCK_PROTOCOL_IMPLEMENTATION_PLAN.md) pre-Phase 1 source auditini va keyingi implementation holati addendum’ini ajratadi. Cart/Product deadlock cycle pre-Phase 1 source’da tasdiqlangan, Phase 1’da lock order bilan uzilgan; real PostgreSQL tasdig‘i alohida test gate bo‘lib qoladi.
 
 - Savat narx yoki zaxirani band qilmaydi.
 - Checkout vaqtida narx va zaxira qayta tekshiriladi.
@@ -343,12 +354,11 @@ Seller profile migration’i uchun `up`/`down` yo‘llari mock `QueryRunner` bil
 - Buyurtma yaratilganda tanlangan ombordagi zaxira 15 daqiqaga vaqtincha band qilinadi. Mijoz shu buyurtma yaratilgach to‘lov qiladi.
 - To‘lov muvaffaqiyatli bo‘lsa, vaqtinchalik bandlov buyurtmaga biriktiriladi. To‘lov 15 daqiqada bo‘lmasa, buyurtma bekor qilinadi va zaxira bo‘shatiladi. To‘lov provayderi nosozligi muddatni uzaytirmaydi.
 - Bekor qilingan buyurtmadan keyin provider’dan muvaffaqiyatli to‘lov webhook’i kelsa, buyurtma bekor holatida qoladi, zaxira qayta band qilinmaydi va pul mijozga avtomatik qaytariladi. Tranzaksiya/refund tarixi saqlanadi; takroriy webhook ikki marta refund qilmaydi.
-- Seller to‘lovdan keyin o‘z child orderini qabul qiladi yoki rad etadi. Rad etsa faqat shu sellerning child orderi bekor qilinadi, faqat shu qism puli dastlabki to‘lov manbalariga qaytariladi va tegishli zaxira bo‘shatiladi; boshqa seller orderlari davom etadi. Rad etish sababi majburiy va mijozga ko‘rinadi.
+- Seller to‘lovdan keyin o‘z child orderini qabul qiladi yoki rad etadi. Rad etsa faqat shu sellerning child orderi bekor qilinadi; tegishli qism uchun refund bitta dastlabki muvaffaqiyatli ParentOrder payment source’iga yuboriladi va zaxira bo‘shatiladi; boshqa seller orderlari davom etadi. Rad etish sababi majburiy va mijozga ko‘rinadi.
 - To‘lov muvaffaqiyatsiz bo‘lsa, 15 daqiqalik muddat ichida qayta urinish mumkin.
-- Mijoz parent order uchun bitta umumiy to‘lov qiladi; uni bir yoki bir nechta to‘lov usuli bilan to‘liq qoplashi mumkin. Bu bo‘lib to‘lash emas. Umumiy 15 daqiqalik to‘lov muddati amal qiladi.
-- Har bir provayder tranzaksiyasi alohida qayd qilinadi, umumiy summa esa seller va shipmentlar bo‘yicha hisobga ajratiladi.
-- Bir tranzaksiya muvaffaqiyatli, boshqasi muvaffaqiyatsiz bo‘lsa, qolgan summani 15 daqiqa ichida qayta to‘lash mumkin. To‘liq summa yig‘ilmaguncha order To‘lov kutilmoqda; to‘liq yig‘ilganda To‘langan bo‘ladi.
-- 15 daqiqa tugaganda order bekor qilinadi, zaxira bo‘shatiladi va muvaffaqiyatli to‘lovlarning barchasi dastlabki manbalariga qaytariladi.
+- Mijoz ParentOrder uchun bitta to‘liq payment obligation’ni qoplaydi; split tender yoki bir nechta partial capture’ni yig‘ish v1’da yo‘q. Bir vaqtda bittadan ortiq active provider attempt bo‘lmaydi; failed/definitively expired attempt’dan keyin retry mumkin, unknown/timeout esa provider reconciliation tugamaguncha yangi charge’ni bloklaydi.
+- Provider tasdiqlagan summa ParentOrder grand total’iga aynan teng bo‘lganda order paid bo‘ladi. Tasodifiy partial capture order’ni paid qilmaydi; reconciliation/refund’ga o‘tadi. Payment attempt va provider transaction alohida qayd qilinadi; ichki allocation seller’lar bo‘yicha bajariladi.
+- 15 daqiqa tugaganda payment_pending order bekor qilinadi, zaxira bo‘shatiladi; kechikkan success orderni qayta ochmaydi va idempotent refund/reconciliation’ga o‘tadi.
 - To‘lov, refund va tranzaksiya tarixi saqlanadi; takroriy to‘lov/refund idempotency bilan cheklanadi.
 - To‘lov to‘liq muvaffaqiyatli bo‘lgach, O‘zbekiston qonunchiligi va fiskal provayder talablari asosida mahsulot, chegirma, yetkazib berish, soliq va refund ma’lumotlarini qamrab oluvchi bitta umumiy fiskal chek chiqariladi. Chek raqami, fiskal belgilar, holati va provayder javobi saqlanadi. Qisman refundda tegishli fiskal qaytarish yoki tuzatish hujjati rasmiylashtiriladi; integratsiya xatosida qayta urinish va admin ogohlantirishi bo‘ladi. Soliq stavkalari yoki qonuniy talablar taxmin bilan kiritilmaydi.
 
@@ -431,9 +441,11 @@ Seller profile migration’i uchun `up`/`down` yo‘llari mock `QueryRunner` bil
 
 ### 8.17 Seller balansi, komissiya va payout
 
-- Seller balansi mijoz tasdig‘ini kutayotgan buyurtmalarni, ishlatish mumkin bo‘lgan balansni, mahsulot va yetkazib berish komissiyalarini, refundlar va yechib olishlarni alohida ko‘rsatadi.
+Komissiya stavkasi checkout final transaction vaqtida snapshot qilinadi; seller qabul qilishi eski order stavkasini o‘zgartirmaydi. To‘liq formula va boshqa tasdiqlangan Order/Checkout qoidalari [`ORDER_CHECKOUT_SPEC.md`](ORDER_CHECKOUT_SPEC.md) da.
+
+- Seller balansi mijoz tasdig‘ini kutayotgan buyurtmalarni, ishlatish mumkin bo‘lgan balansni, tasdiqlangan siyosat bo‘yicha komissiya komponentlarini, refundlar va yechib olishlarni alohida ko‘rsatadi. Commission base va delivery fee qoidalari tasdiqlanmaguncha tegishli komponentlar o‘chiq turadi.
 - Sellerga pul mijoz olganini tasdiqlagandan keyin chiqariladi. Mijoz tasdiqlamasa avtomatik payout qilinmaydi; admin nizoni ko‘rib chiqishi mumkin.
-- Komissiya stavkasi seller buyurtmani qabul qilganda muzlatiladi. Yakuniy komissiya summasi yetkazib berish va refund natijalarini hisobga olib aniqlanadi; mahsulot va yetkazib berish komissiyasi alohida.
+- Komissiya stavkasi checkout paytida muzlatiladi. Yakuniy komissiya refund natijasini hisobga oladi; commission base, delivery fee’ga commission va refund reverse formulasi tasdiqlanmaguncha `TBD`.
 - Admin seller bo‘yicha alohida, jumladan vaqtinchalik maxsus komissiya stavkasini belgilashi mumkin.
 - Seller bank kartasi yoki hisob raqamiga pul yechishi mumkin; oldin shaxsi va bank ma’lumotlari tekshiriladi.
 - Seller pul yechish so‘rovini o‘zi bekor qila olmaydi; payout va yechish tarixi saqlanadi.
@@ -518,17 +530,17 @@ Quyidagi masalalar hozircha yakuniy qaror qilinmagan. Ularni o‘zicha belgilab,
 14. **Token/session revocation mexanizmining texnik tanlovi** hali belgilanmagan.
 15. **Queue/scheduler mexanizmining aniq texnologiyasi** implementatsiyadan oldin tanlanadi; retry va transactional outbox mexanizmlari talab qilingan.
 16. **Rejalashtirilgan modullar uchun yakuniy API kontraktlari, database sxemasi va migration dizayni** hali loyihalanmagan.
-17. **Seller javob bermaganda qo‘shimcha kutish muddati qamrovi:** ko‘p sellerli parent orderda avtomatik bekor qilish tegishli child ordergami yoki butun parent ordergami tatbiq etilishi aniqlashtirilmagan.
-18. **Mijozning tanlovi bo‘lmasa:** seller javob muddati tugagach mijoz kutish yoki bekor qilishni tanlamasa, qo‘shimcha kutish qachon boshlanishi yoki buyurtma qaysi vaqtda bekor qilinishi belgilanmagan.
+17. **Seller javob bermaganda qo‘shimcha kutish:** qamrov tasdiqlangan — successful payment’dan 30 minut keyin faqat javob bermagan seller’ning SellerOrder’i bekor qilinadi, reservation’i release qilinadi va shu child bo‘yicha refund boshlanadi; boshqa SellerOrder’lar davom etadi. Buyer overdue bo‘lgach qo‘shimcha kutishni tanlashi mumkin; uning ruxsat etilgan davomiyligi admin config’dan olinadi.
+18. **Mijozning tanlovi bo‘lmasa:** qo‘shimcha kutish faqat buyer uni explicit tanlaganda boshlanadi. Tanlov bo‘lmasa, dastlabki 30 minutlik deadline’dagi seller-only cancellation/refund qoidasi ishlaydi. Boshqa cancellation request’lari uchun ochiq siyosat masalalari alohida qoladi.
 
 ## 10. Keyingi bosqich
 
-Keyingi mahsulot yo‘nalishidagi ish — Products modulini joriy qilishdan oldin mavjud backend arxitekturasiga mos dizaynni tayyorlash, ushbu hujjatdagi ochiq masalalarni aniqlashtirish va tasdiqlangan talablarni migration hamda testlar bilan bosqichma-bosqich amalga oshirish. Hozircha Products yoki boshqa yangi biznes moduli tayyor deb hisoblanmaydi.
+Keyingi Order yo‘nalishidagi ish — Checkout/ParentOrder/SellerOrder/Reservation dizaynini mavjud Products, Cart va Inventory writer’lari bilan integratsiya qilish, ochiq business/vendor/legal masalalarni yopish va har bir phase’ni migration hamda real PostgreSQL testlari bilan tasdiqlash. Phase 1 mavjud source yo‘llarini o‘zgartirdi; Checkout/Reservation tayyor yoki ishga tushgan deb hisoblanmaydi.
 
 ## 11. Yangi chat uchun ko‘rsatma
 
 - Avval ushbu PROJECT_CONTEXT.md va backend/AGENTS.md ni o‘rgan.
-- Products moduli keyingi rejalashtirilgan yo‘nalish, ammo hali bajarilmagan.
+- Checkout/Order/Reservation keyingi rejalashtirilgan yo‘nalish; Products/Categories, Cart va Inventory/Warehouse kodlari mavjud. Phase 1 holati §8.10 va `LOCK_PROTOCOL_IMPLEMENTATION_PLAN.md`da.
 - Foydalanuvchiga o‘zbek tilida, sodda va aniq tushuntir.
 - .js import kengaytmalarini va TypeORM arxitekturasini saqla; Prisma ishlatma.
 - Database sxemasini synchronize: true orqali o‘zgartirma; migration ishlat.
