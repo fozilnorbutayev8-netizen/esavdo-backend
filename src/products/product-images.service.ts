@@ -263,9 +263,11 @@ export class ProductImagesService {
   private async cleanupExpiredUploads(productId: string, actorUserId: string, admin: boolean) {
     const expired = await this.dataSource.transaction(async (manager) => {
       await this.lockProduct(manager, actorUserId, productId, admin);
+      // Retry prior blob deletions: storage may fail after the row enters DELETING.
       const rows = await manager.query(
-        `SELECT id, object_key FROM product_images WHERE product_id=$1 AND status=$2
-         AND upload_expires_at <= clock_timestamp() FOR UPDATE`, [productId, ProductImageStatus.PENDING],
+        `SELECT id, object_key FROM product_images WHERE product_id=$1
+         AND ((status=$2 AND upload_expires_at <= clock_timestamp()) OR status=$3)
+         ORDER BY id FOR UPDATE`, [productId, ProductImageStatus.PENDING, ProductImageStatus.DELETING],
       ) as Array<{ id: string; object_key: string }>;
       if (rows.length) await manager.query(
         `UPDATE product_images SET status=$2, upload_expires_at=NULL, updated_at=now()

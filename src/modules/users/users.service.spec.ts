@@ -7,20 +7,22 @@ import { UsersService } from './users.service.js';
 
 describe('UsersService role initialization', () => {
   let savedUsers: User[];
+  let saveUser: ReturnType<typeof vi.fn>;
   let rolesService: { findRoleByKey: ReturnType<typeof vi.fn> };
   let service: UsersService;
 
   beforeEach(() => {
     savedUsers = [];
+    saveUser = vi.fn(async (user: User) => {
+      savedUsers.push(user);
+      return user;
+    });
     const repository = {
       findOne: vi.fn(async ({ where }: { where: { phone: string } }) =>
         savedUsers.find((user) => user.phone === where.phone) ?? null,
       ),
       create: vi.fn((values: Partial<User>) => values as User),
-      save: vi.fn(async (user: User) => {
-        savedUsers.push(user);
-        return user;
-      }),
+      save: saveUser,
     };
     rolesService = {
       findRoleByKey: vi.fn().mockResolvedValue({
@@ -54,5 +56,25 @@ describe('UsersService role initialization', () => {
     ).rejects.toThrow(ConflictException);
     expect(rolesService.findRoleByKey).not.toHaveBeenCalled();
     expect(savedUsers).toHaveLength(1);
+  });
+
+  it('maps a concurrent phone unique-index violation to the duplicate-phone conflict', async () => {
+    saveUser.mockRejectedValueOnce(Object.assign(new Error('duplicate key'), {
+      driverError: { code: '23505', constraint: 'IDX_a000cca60bcf04454e72769949' },
+    }));
+
+    await expect(service.create({ phone: '+998901234567' })).rejects.toThrow(
+      ConflictException,
+    );
+  });
+
+  it('does not translate unrelated database unique violations', async () => {
+    saveUser.mockRejectedValueOnce(Object.assign(new Error('unrelated unique key'), {
+      driverError: { code: '23505', constraint: 'some_other_unique_index' },
+    }));
+
+    await expect(service.create({ phone: '+998901234567' })).rejects.toThrow(
+      'unrelated unique key',
+    );
   });
 });

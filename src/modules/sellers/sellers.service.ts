@@ -36,16 +36,32 @@ export class SellersService {
     }
 
     if (existing) {
-      existing.businessName = dto.businessName;
-      existing.businessDescription = dto.businessDescription ?? null;
-      existing.contactPhone = dto.contactPhone ?? null;
-      existing.contactEmail = dto.contactEmail ?? null;
-      existing.approvalStatus = SellerApprovalStatus.PENDING;
-      existing.reviewedAt = null;
-      existing.reviewedByUserId = null;
-      existing.rejectionReason = null;
+      const result = await this.sellerProfilesRepository.update(
+        {
+          id: existing.id,
+          approvalStatus: SellerApprovalStatus.REJECTED,
+        },
+        {
+          businessName: dto.businessName,
+          businessDescription: dto.businessDescription ?? null,
+          contactPhone: dto.contactPhone ?? null,
+          contactEmail: dto.contactEmail ?? null,
+          approvalStatus: SellerApprovalStatus.PENDING,
+          reviewedAt: null,
+          reviewedByUserId: null,
+          rejectionReason: null,
+        },
+      );
+      if (result.affected !== 1) {
+        throw new ConflictException(
+          'Seller arizasi parallel o‘zgardi; qayta urinib ko‘ring',
+        );
+      }
 
-      const resubmitted = await this.sellerProfilesRepository.save(existing);
+      const resubmitted = await this.sellerProfilesRepository.findOne({
+        where: { user: { id: userId } },
+      });
+      if (!resubmitted) throw new NotFoundException('Seller profili topilmadi');
       return SellerProfileResponseDto.from(resubmitted);
     }
 

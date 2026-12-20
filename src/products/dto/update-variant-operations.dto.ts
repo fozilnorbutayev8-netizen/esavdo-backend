@@ -1,8 +1,9 @@
-import { IsInt, IsOptional, IsString, MaxLength, Min, ValidateIf } from 'class-validator';
+import { IsInt, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
 export class UpdateVariantPriceDto {
   @IsInt()
   @Min(0)
+  @Max(2_147_483_647)
   priceUzs: number;
 }
 
@@ -16,6 +17,7 @@ export class UpdateVariantOperationsDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsInt()
   @Min(0)
+  @Max(2_147_483_647)
   priceUzs?: number;
 
   @ValidateIf((_, value) => value !== undefined)

@@ -24,7 +24,10 @@ function fixture(options: { owner?: SellerProfile; product?: Product | null; fai
     priceUzs: 1000, stock: 2, isDefault: true, isArchived: false,
     sellerWarehouseCode: null, manufacturerBarcode: null,
   });
-  const sellerRepo = { findOne: vi.fn().mockResolvedValue(options.owner ?? seller) };
+  const sellerRepo = {
+    findOne: vi.fn().mockResolvedValue(options.owner ?? seller),
+    findOneBy: vi.fn().mockResolvedValue(options.owner ?? seller),
+  };
   const categoryRepo = { findOneBy: vi.fn().mockResolvedValue({ id: 'category-1', isActive: true }) };
   const productsRepo = {
     count: vi.fn().mockResolvedValue(0),
@@ -44,7 +47,25 @@ function fixture(options: { owner?: SellerProfile; product?: Product | null; fai
     update: vi.fn().mockResolvedValue({ affected: 1 }),
   };
   const manager = {
-    query: vi.fn().mockResolvedValue(options.hasPrimaryImage === false ? [] : [{ id: 'image-primary' }]),
+    query: vi.fn(async (sql: string) => {
+      const normalizedSql = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (normalizedSql.startsWith('select id from seller_profiles')) {
+        return [{ id: (options.owner ?? seller).id }];
+      }
+      if (normalizedSql.startsWith('with recursive category_chain')) {
+        return [{ id: 'category-1' }];
+      }
+      if (normalizedSql.startsWith('select id, parent_id, is_active from categories')) {
+        return [{ id: 'category-1', parent_id: null, is_active: true }];
+      }
+      if (normalizedSql.startsWith('select category_id, seller_id from products')) {
+        return [{ category_id: 'category-1', seller_id: seller.id }];
+      }
+      if (normalizedSql.startsWith('select id from product_images')) {
+        return options.hasPrimaryImage === false ? [] : [{ id: 'image-primary' }];
+      }
+      return [];
+    }),
     getRepository: vi.fn((entity) => entity === SellerProfile ? sellerRepo
       : entity === Category ? categoryRepo : entity === Product ? productsRepo : variantsRepo),
   } as unknown as EntityManager;

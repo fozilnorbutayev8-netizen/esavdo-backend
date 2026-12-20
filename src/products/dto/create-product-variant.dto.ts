@@ -1,10 +1,10 @@
-import { IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
+import { IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 
 export class CreateProductVariantDto {
   @IsString() @MaxLength(150)
   name: string;
 
-  @IsInt() @Min(0)
+  @IsInt() @Min(0) @Max(2_147_483_647)
   priceUzs: number;
 
   @IsOptional() @IsInt() @Min(0)

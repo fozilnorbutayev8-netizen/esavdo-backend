@@ -1,4 +1,4 @@
-import { IsInt, IsOptional, IsString, IsUUID, MaxLength, Min } from 'class-validator';
+import { IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
 export class CreateProductDto {
   @IsUUID()
@@ -10,7 +10,7 @@ export class CreateProductDto {
   @IsOptional() @IsString()
   description?: string | null;
 
-  @IsInt() @Min(0)
+  @IsInt() @Min(0) @Max(2_147_483_647)
   priceUzs: number;
 
   @IsOptional() @IsInt() @Min(0)

@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { createHmac, randomInt } from 'node:crypto';
 import { OTP_HASH_SECRET, OTP_STORE } from './otp-store.js';
-import type { OtpStore } from './otp-store.js';
+import type { OtpStore, OtpVerificationResult } from './otp-store.js';
 import { SMS_PROVIDER } from './sms-provider.js';
 import type { SmsProvider } from './sms-provider.js';
 
@@ -33,12 +33,17 @@ export class OtpService {
   async generateOtp(phone: string): Promise<void> {
     const code = this.codeGenerator(100000, 1000000).toString();
     const codeHash = this.hashCode(phone, code);
-    const issued = await this.otpStore.issue(
-      phone,
-      codeHash,
-      OTP_TTL_SECONDS,
-      OTP_RESEND_COOLDOWN_SECONDS,
-    );
+    let issued: boolean;
+    try {
+      issued = await this.otpStore.issue(
+        phone,
+        codeHash,
+        OTP_TTL_SECONDS,
+        OTP_RESEND_COOLDOWN_SECONDS,
+      );
+    } catch {
+      throw new ServiceUnavailableException('OTP xizmati vaqtincha mavjud emas');
+    }
 
     if (!issued) {
       throw new BadRequestException(
@@ -61,11 +66,16 @@ export class OtpService {
   }
 
   async verifyOtp(phone: string, code: string): Promise<boolean> {
-    const result = await this.otpStore.verify(
-      phone,
-      this.hashCode(phone, code),
-      OTP_MAX_ATTEMPTS,
-    );
+    let result: OtpVerificationResult;
+    try {
+      result = await this.otpStore.verify(
+        phone,
+        this.hashCode(phone, code),
+        OTP_MAX_ATTEMPTS,
+      );
+    } catch {
+      throw new ServiceUnavailableException('OTP xizmati vaqtincha mavjud emas');
+    }
 
     if (result.status === 'accepted') return true;
     if (result.status === 'missing') {

@@ -211,7 +211,7 @@ export class ProductAttributeValuesService {
           break;
         case AttributeType.NUMBER:
           if (typeof input.value !== 'number' || !Number.isFinite(input.value) || input.optionId !== undefined ||
-            (definition.number_format === 'integer' && !Number.isInteger(input.value))) this.invalidType();
+            (definition.number_format === 'integer' && !Number.isSafeInteger(input.value))) this.invalidType();
           result.numberValue = String(input.value);
           break;
         case AttributeType.BOOLEAN:

@@ -18,6 +18,7 @@ describe('SellersService', () => {
     findOne: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>;
     save: ReturnType<typeof vi.fn>;
+    update: ReturnType<typeof vi.fn>;
   };
   let service: SellersService;
 
@@ -73,6 +74,17 @@ describe('SellersService', () => {
         if (index < 0) profiles.push(profile);
         else profiles[index] = profile;
         return profile;
+      }),
+      update: vi.fn(async (
+        criteria: { id: string; approvalStatus: SellerApprovalStatus },
+        changes: Partial<SellerProfile>,
+      ) => {
+        const profile = profiles.find((item) =>
+          item.id === criteria.id && item.approvalStatus === criteria.approvalStatus,
+        );
+        if (!profile) return { affected: 0 };
+        Object.assign(profile, changes, { updatedAt: new Date() });
+        return { affected: 1 };
       }),
     };
     service = new SellersService(
@@ -136,6 +148,29 @@ describe('SellersService', () => {
     });
     expect(blockedProfile.reviewedByUserId).toBeNull();
     expect(blockedProfile.blockReason).toBe('Independent seller block');
+  });
+
+  it('allows only one concurrent resubmission of the same rejected profile', async () => {
+    const rejected = makeProfile('seller-1', {
+      approvalStatus: SellerApprovalStatus.REJECTED,
+      rejectionReason: 'Old reason',
+    });
+    profiles.push(rejected);
+
+    const outcomes = await Promise.allSettled([
+      service.applyForProfile('seller-1', { businessName: 'Shop A' } as ApplySellerProfileDto),
+      service.applyForProfile('seller-1', { businessName: 'Shop B' } as ApplySellerProfileDto),
+    ]);
+
+    expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(1);
+    const rejectedOutcome = outcomes.find((outcome) => outcome.status === 'rejected');
+    expect(rejectedOutcome).toMatchObject({
+      status: 'rejected',
+      reason: expect.any(ConflictException),
+    });
+    expect(profiles).toHaveLength(1);
+    expect(rejected.approvalStatus).toBe(SellerApprovalStatus.PENDING);
+    expect(['Shop A', 'Shop B']).toContain(rejected.businessName);
   });
 
   it('returns only the authenticated user profile and reports absence', async () => {

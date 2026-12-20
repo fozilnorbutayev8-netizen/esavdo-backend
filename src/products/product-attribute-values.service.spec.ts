@@ -77,6 +77,25 @@ describe('ProductAttributeValuesService', () => {
       String(sql).startsWith('INSERT INTO product_attribute_values'))).toBe(false);
   });
 
+  it('rejects an integer attribute outside JavaScript safe integer range', async () => {
+    const { service, query } = fixture();
+    await expect(service.save('seller-user-1', 'product-1', [
+      { attributeDefinitionId: 'attribute-2', value: Number.MAX_SAFE_INTEGER + 1 },
+    ])).rejects.toBeInstanceOf(BadRequestException);
+    expect(query.mock.calls.some(([sql]) =>
+      String(sql).startsWith('INSERT INTO product_attribute_values'))).toBe(false);
+  });
+
+  it('accepts the largest JavaScript safe integer for an integer attribute', async () => {
+    const { service, query } = fixture();
+    await service.save('seller-user-1', 'product-1', [
+      { attributeDefinitionId: 'attribute-2', value: Number.MAX_SAFE_INTEGER },
+    ]);
+    const insert = query.mock.calls.find(([sql]) =>
+      String(sql).startsWith('INSERT INTO product_attribute_values'));
+    expect(insert?.[1]).toEqual(['product-1', 'attribute-2', null, String(Number.MAX_SAFE_INTEGER), null, null]);
+  });
+
   it('rejects select options that are inactive or belong to another attribute', async () => {
     const f = fixture({ activeOptions: [{ id: 'option-1', attribute_definition_id: 'attribute-2' }] });
     await expect(f.service.save('seller-user-1', 'product-1', [allValues[2]!]))

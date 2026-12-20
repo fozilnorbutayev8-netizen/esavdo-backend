@@ -19,6 +19,16 @@ import { User } from './user.entity.js';
 import { CreateUserDto } from './dto/create-user.dto.js';
 import { RolesService } from '../roles/roles.service.js';
 
+const USER_PHONE_UNIQUE_INDEX = 'IDX_a000cca60bcf04454e72769949';
+
+function isPhoneUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || !('driverError' in error)) return false;
+  const driverError = error.driverError;
+  if (!driverError || typeof driverError !== 'object') return false;
+  return 'code' in driverError && driverError.code === '23505' &&
+    'constraint' in driverError && driverError.constraint === USER_PHONE_UNIQUE_INDEX;
+}
+
 @Injectable()
 export class UsersService {
   constructor(
@@ -73,7 +83,16 @@ export class UsersService {
       roles: [buyerRole],
     });
 
-    return this.usersRepository.save(user);
+    try {
+      return await this.usersRepository.save(user);
+    } catch (error) {
+      if (isPhoneUniqueViolation(error)) {
+        throw new ConflictException(
+          'Bu telefon raqami allaqachon ro‘yxatdan o‘tgan',
+        );
+      }
+      throw error;
+    }
   }
 
   async issuePasswordSetupToken(phone: string): Promise<string> {

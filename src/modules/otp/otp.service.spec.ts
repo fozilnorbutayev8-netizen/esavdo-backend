@@ -146,6 +146,25 @@ describe('OtpService', () => {
     await expect(service.generateOtp(phone)).resolves.toBeUndefined();
   });
 
+  it('returns a generic service error when OTP storage is unavailable during issue', async () => {
+    vi.spyOn(store, 'issue').mockRejectedValue(new Error('Redis connection detail'));
+
+    const error = await service.generateOtp(phone).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ServiceUnavailableException);
+    expect((error as Error).message).not.toContain('Redis connection detail');
+    expect(smsProvider.sendOtp).not.toHaveBeenCalled();
+  });
+
+  it('returns a generic service error when OTP storage is unavailable during verification', async () => {
+    vi.spyOn(store, 'verify').mockRejectedValue(new Error('Redis connection detail'));
+
+    const error = await service.verifyOtp(phone, String(code)).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ServiceUnavailableException);
+    expect((error as Error).message).not.toContain('Redis connection detail');
+  });
+
   it('clears the code and cooldown so SMS delivery can be retried immediately', async () => {
     smsProvider.sendOtp
       .mockRejectedValueOnce(new Error('provider secret detail'))

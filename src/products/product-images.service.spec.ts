@@ -10,17 +10,34 @@ const userId = 'seller-user-1';
 const productId = '00000000-0000-4000-8000-000000000001';
 const imageId = '00000000-0000-4000-8000-000000000002';
 
-function setup(options: { owner?: string; contentType?: string; imageBytes?: Buffer } = {}) {
+function setup(options: {
+  owner?: string;
+  contentType?: string;
+  imageBytes?: Buffer;
+  cleanupRows?: Array<{ id: string; object_key: string }>;
+} = {}) {
   const bytes = options.imageBytes ?? Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
   const checksumSha256 = createHash('sha256').update(bytes).digest('base64');
   const createPresignedUploadUrl = vi.fn().mockResolvedValue('https://signed.invalid/put');
   const uploadObject = vi.fn().mockResolvedValue(undefined);
+  const deleteObject = vi.fn().mockResolvedValue(undefined);
   const managerQuery = vi.fn(async (sql: string) => {
-    if (sql.includes('FOR UPDATE OF product')) return [{ id: productId, status: 'draft', owner_user_id: options.owner ?? userId }];
+    if (sql.includes('FOR UPDATE OF product')) return [{
+      id: productId, seller_id: 'seller-profile-1', category_id: 'category-1',
+      status: 'draft', owner_user_id: options.owner ?? userId,
+    }];
+    if (sql.includes('FROM products product JOIN seller_profiles')) return [{
+      id: productId, seller_id: 'seller-profile-1', category_id: 'category-1',
+      status: 'draft', owner_user_id: options.owner ?? userId,
+    }];
+    if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: 'category-1' }];
+    if (sql.includes('SELECT id, parent_id, is_active FROM categories')) return [{
+      id: 'category-1', parent_id: null, is_active: true,
+    }];
     if (sql.includes('count(*)::int AS count')) return [{ count: 0 }];
     if (sql.includes('SELECT id FROM product_images WHERE product_id=$1 AND checksum_sha256')) return [];
     if (sql.includes('next_order')) return [{ next_order: 0 }];
-    if (sql.includes('upload_expires_at <= clock_timestamp()')) return [];
+    if (sql.includes('SELECT id, object_key FROM product_images')) return options.cleanupRows ?? [];
     if (sql.includes('SELECT id, status, upload_expires_at')) return [{ id: imageId, status: ProductImageStatus.PENDING, upload_expires_at: new Date(Date.now() + 60_000) }];
     return [];
   });
@@ -29,7 +46,7 @@ function setup(options: { owner?: string; contentType?: string; imageBytes?: Buf
     uploadObject,
     createPresignedDownloadUrl: vi.fn().mockResolvedValue('https://signed.invalid/get'),
     readObject: vi.fn().mockResolvedValue({ body: bytes, contentType: options.contentType ?? 'image/png' }),
-    deleteObject: vi.fn().mockResolvedValue(undefined),
+    deleteObject,
   };
   const save = vi.fn().mockImplementation(async (image) => ({ ...image, id: imageId }));
   const repository = { create: vi.fn((image) => image), save };
@@ -43,7 +60,7 @@ function setup(options: { owner?: string; contentType?: string; imageBytes?: Buf
     return [];
   });
   const dataSource = { transaction, query } as unknown as DataSource;
-  return { service: new ProductImagesService(dataSource, storage), storage, query, uploadObject, createPresignedUploadUrl, manager, managerQuery, repository, transaction, checksumSha256, bytes };
+  return { service: new ProductImagesService(dataSource, storage), storage, query, uploadObject, deleteObject, createPresignedUploadUrl, manager, managerQuery, repository, transaction, checksumSha256, bytes };
 }
 
 describe('ProductImagesService', () => {
@@ -57,6 +74,28 @@ describe('ProductImagesService', () => {
     } });
     expect(f.createPresignedUploadUrl).not.toHaveBeenCalled();
     expect(f.repository.save).toHaveBeenCalledWith(expect.objectContaining({ status: ProductImageStatus.PENDING, isPrimary: false }));
+  });
+
+  it('retries a deleting image after object storage failed during expired-upload cleanup', async () => {
+    const expiredUpload = { id: imageId, object_key: `products/${productId}/${imageId}` };
+    const f = setup({ cleanupRows: [expiredUpload] });
+    f.deleteObject.mockRejectedValueOnce(new Error('storage unavailable'));
+
+    await expect(f.service.createUploadIntent(userId, productId, {
+      contentType: 'image/png', sizeBytes: f.bytes.length, checksumSha256: f.checksumSha256,
+    })).rejects.toThrow('storage unavailable');
+
+    await expect(f.service.createUploadIntent(userId, productId, {
+      contentType: 'image/png', sizeBytes: f.bytes.length, checksumSha256: f.checksumSha256,
+    })).resolves.toMatchObject({ id: expect.any(String) });
+
+    const cleanupCalls = f.managerQuery.mock.calls.filter(([sql]) =>
+      String(sql).includes('SELECT id, object_key FROM product_images'));
+    expect(cleanupCalls).toHaveLength(2);
+    expect(String(cleanupCalls[0]?.[0])).toContain('status=$3');
+    expect(cleanupCalls[0]?.[1]).toEqual([productId, ProductImageStatus.PENDING, ProductImageStatus.DELETING]);
+    expect(f.deleteObject).toHaveBeenCalledTimes(2);
+    expect(f.repository.save).toHaveBeenCalledOnce();
   });
 
   it('hides a foreign seller product as not found', async () => {

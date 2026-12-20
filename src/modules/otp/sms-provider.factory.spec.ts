@@ -15,7 +15,7 @@ describe('SMS provider selection', () => {
     expect(provider).toBeInstanceOf(DevelopmentSmsProvider);
     await provider.sendOtp('+998901234567', '123456');
     expect(logSpy).toHaveBeenCalledWith(
-      '[development only] OTP for +998901234567: 123456',
+      '[development only] OTP for +**********67: 123456',
     );
   });
 
