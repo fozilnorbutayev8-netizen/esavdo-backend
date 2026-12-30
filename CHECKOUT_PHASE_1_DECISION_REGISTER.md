@@ -208,9 +208,18 @@ The recommendations below are technical recommendations for review, not accepted
 - **Blocks:** Outbox/worker and scheduled expiry/payment/refund integrations; checkout activation depends on workers and feature controls.
 - **Closure evidence:** Approved queue/worker owner, lease/retry/backoff and poison-event policy, provider idempotency contract, monitoring/runbook, lock-order test, and feature-flag/rollback ownership.
 
+### DR-21 — M1-only Project Owner PII gate scope exception
+
+- **Decision:** The Project Owner approved this limited scope exception in chat on 2026-12-30. Within M1, only the three required composite UNIQUE targets may be added: `products (id, seller_id)`, `product_variants (id, product_id)`, and `warehouses (id, seller_id)`. Preserve the existing UNIQUE on `warehouse_inventories (warehouse_id, variant_id)` and use the existing `seller_profiles.id` PRIMARY KEY. The chat approval is not a certified electronic signature.
+- **Scope limit:** This decision does not approve any option in PII ADR-01 through ADR-05 and does not change their `Proposed / Pending Approval` status. It applies only to M1 composite-key-only work.
+- **Mandatory gates:** DBA/Platform migration review, the production PostgreSQL target, timeout and connection budget, lock/window review, duplicate preflight, rollback plan, and PostgreSQL tests remain required. Relevant PII ADR approvals remain mandatory for PII-related M2–M4 schema work and associated functionality. Production migration and Checkout activation require separate authorization.
+- **Decision authority:** Project Owner for this M1-only scope exception. DBA/Platform retains the technical migration review and approval responsibilities. PII policy remains with each ADR’s required domain approvers.
+- **Blocks:** M1 migration execution until every M1 DBA/Platform gate is closed. M2–M4 PII-bearing schema and associated functionality remain gated by their relevant PII ADR approvals. No production migration or Checkout activation is authorized.
+- **Closure evidence:** The 2026-12-30 Project Owner chat approval records the scope exception. DBA/Platform review and all migration/test evidence listed above remain outstanding. This chat record is not certified electronic-signature evidence.
+
 ## Phase B gate summary
 
-The Phase B minimum gate is the implementation plan’s §10 checklist, not this register’s recommendations. At minimum, close DR-01 through DR-06 and DR-08 through DR-15 where their fields/constraints are introduced; close the PII approvals before address/quote consent schema; and approve DR-18 before any migration execution. DR-16 through DR-20 gate their dependent quote, payment, worker, reservation, and activation behavior. Passing the existing 21/21 Phase 1 PostgreSQL suite does not close the checkout/reservation concurrency gate.
+The Phase B minimum gate is the implementation plan’s §10 checklist, not this register’s recommendations. At minimum, close DR-01 through DR-06 and DR-08 through DR-15 where their fields/constraints are introduced; close the PII approvals before address/quote consent schema; and approve DR-18 before any migration execution. DR-21 is limited to the M1 composite-key-only PII gate scope and does not close DR-18 or waive any other Phase B condition. DR-16 through DR-20 gate their dependent quote, payment, worker, reservation, and activation behavior. Passing the existing 21/21 Phase 1 PostgreSQL suite does not close the checkout/reservation concurrency gate.
 
 The plan describes Phase B as additive schema work for Quote/Consent, idempotency claims, ParentOrder, and prerequisites (`CHECKOUT_PHASE_1_IMPLEMENTATION_PLAN.md:397-402`). This register does **not** authorize that work. The V2 audit’s design verdict permits Phase A only and explicitly leaves Phase B and reservation/checkout writes gated (`CHECKOUT_PHASE_1_PLAN_AUDIT_V2.md:12,59`).
 
@@ -222,4 +231,4 @@ The plan describes Phase B as additive schema work for Quote/Consent, idempotenc
 
 ## Approval record
 
-This register records no approvals and accepts no ADR option. All five PII ADRs remain **Proposed / Pending Approval**; the approval matrix remains pending. No Phase B implementation, migration execution, checkout/reservation activation, or production deployment is authorized by this document.
+The Project Owner’s 2026-12-30 chat approval is recorded only as the limited M1 PII gate scope exception in DR-21. It is not a certified electronic signature, does not approve any PII ADR option, and does not change the status of any ADR. All five PII ADRs remain **Proposed / Pending Approval**, and the approval matrix remains pending. DBA/Platform migration gates remain open. No Phase B implementation beyond the limited M1 scope, migration execution before those gates close, checkout/reservation activation, or production deployment is authorized by this document.
