@@ -49,6 +49,14 @@ describe('SellerProfile entity mapping', () => {
     expect(checks).toContain('CHK_seller_profiles_seller_status');
     expect(checks).toContain('CHK_seller_profiles_product_limit_nonnegative');
     expect(checks).toContain('CHK_seller_profiles_variant_limit_nonnegative');
+    const cutoverColumn = metadata.columns.find(
+      (item) => item.target === SellerProfile && item.propertyName === 'inventoryCutoverCompleted',
+    );
+    expect(cutoverColumn?.options).toMatchObject({
+      name: 'inventory_cutover_completed',
+      type: 'boolean',
+      default: false,
+    });
   });
 
   it('uses the agreed status values and treats unlimited quotas as uncapped', () => {

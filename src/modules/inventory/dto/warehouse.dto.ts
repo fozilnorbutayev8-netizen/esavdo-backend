@@ -39,6 +39,7 @@ export class UpdateWarehouseDto {
 
 export class AdminUpdateWarehouseDto {
   @IsOptional() @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value) @IsBoolean() isActive?: boolean;
+  @IsOptional() @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value) @IsBoolean() isPrimary?: boolean;
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(1000000) priority?: number;
 }
 
@@ -93,7 +94,6 @@ export class LegacyStockMigrationVariantDto {
 
 export class LegacyStockMigrationDto {
   @IsArray()
-  @ArrayNotEmpty()
   @ArrayUnique((variant: LegacyStockMigrationVariantDto) =>
     typeof variant?.variantId === 'string' ? variant.variantId.toLowerCase() : variant?.variantId,
   )

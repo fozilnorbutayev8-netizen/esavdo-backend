@@ -28,6 +28,8 @@ The previously reported documentation gaps M-01, L-01, and L-02 are closed by th
 
 The package's `APPROVE / REJECT / APPROVE WITH CONDITIONS` text is a response template, not evidence that anyone approved. The register's current status summary is **26 Pending, 0 Approved, 0 Rejected, 0 Deferred**; its approval template remains `TBD`. No response, approver name, date, evidence link, or condition closure was found for DR-A01–A05, DR-B02, or DR-C06.
 
+For the current approval record, each Legal, Privacy/Data Protection, and Security response must be entered as a separate decision row. DR-A03 also requires its own SRE/Operations runbook decision, apart from the DBA/Platform feasibility review. DR-A05 design approval may close its Phase A entry gate only after the proposed migration/rollback design and role reviews are recorded; isolated migration and rollback tests remain Phase A exit acceptance evidence. Every covered DR remains Pending until its required role-specific evidence is recorded.
+
 ## 3. Findings
 
 ### Medium

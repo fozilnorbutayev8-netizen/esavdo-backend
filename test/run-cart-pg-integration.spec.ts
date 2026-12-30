@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -103,6 +103,11 @@ function runWithFakeDocker(projectContainerId: string, listedNetwork: 'expected'
       timeout: 30_000,
       windowsHide: true,
     });
+    if (!existsSync(callsFile)) {
+      throw new Error(
+        `Fake Docker did not create calls.log (status=${result.status ?? 'null'}, error=${result.error?.message ?? 'none'}, stderr=${result.stderr ?? ''})`,
+      );
+    }
     return {
       result,
       calls: readFileSync(callsFile, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line) as string[]),

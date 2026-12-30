@@ -22,6 +22,8 @@ export interface ProductRevisionSnapshot {
     sku: string;
     priceUzs: number;
     stock: number;
+    /** Optional only in legacy persisted snapshots created before P2. New snapshots always include it. */
+    inventorySource?: 'legacy' | 'warehouse';
     sellerWarehouseCode: string | null;
     manufacturerBarcode: string | null;
     isDefault: boolean;

@@ -6,13 +6,18 @@ import { JwtService } from '@nestjs/jwt';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { DataSource } from 'typeorm';
+import type { QueryRunner } from 'typeorm';
 import { CartController } from '../src/modules/cart/cart.controller.js';
 import { CartService } from '../src/modules/cart/cart.service.js';
 import { InventoryService } from '../src/modules/inventory/inventory.service.js';
+import { SellerProfile } from '../src/modules/sellers/seller-profile.entity.js';
+import { SellersService } from '../src/modules/sellers/sellers.service.js';
 import { Product } from '../src/products/product.entity.js';
 import { ProductVariant } from '../src/products/product-variant.entity.js';
 import { ListProductsQueryDto } from '../src/products/dto/list-products-query.dto.js';
 import { ProductsService } from '../src/products/products.service.js';
+import { ProductRevisionsService } from '../src/products/product-revisions.service.js';
+import { CategoriesService } from '../src/products/categories/categories.service.js';
 import { CategoryAttributesService } from '../src/products/categories/category-attributes.service.js';
 import { ProductAttributeValuesService } from '../src/products/product-attribute-values.service.js';
 import { CurrentUserLoader } from '../src/modules/auth/current-user-loader.service.js';
@@ -20,6 +25,7 @@ import { JwtAuthGuard } from '../src/modules/auth/jwt-auth.guard.js';
 import { RolesGuard } from '../src/modules/roles/roles.guard.js';
 import { RolesService } from '../src/modules/roles/roles.service.js';
 import { CreateCarts1796230000000 } from '../src/database/migrations/1796230000000-CreateCarts.js';
+import { AddWarehousePrimaryAndSellerInventoryCutover1798444481000 } from '../src/database/migrations/1798444481000-AddWarehousePrimaryAndSellerInventoryCutover.js';
 import {
   assertCartTestDatabaseTarget,
   assertSafeCartTestDataSourceOptions,
@@ -38,7 +44,36 @@ interface CatalogFixture {
   variantId: string;
 }
 
-describe('Cart PostgreSQL integration', () => {
+interface LockWaiter {
+  pid: number;
+  wait_event_type: string | null;
+  query: string | null;
+  blocking_pids: number[];
+}
+
+type TrackedOutcome<T> = { value: T; error?: never } | { error: unknown; value?: never };
+
+function track<T>(operation: Promise<T>) {
+  let settled = false;
+  const outcome: Promise<TrackedOutcome<T>> = operation.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  ).finally(() => { settled = true; });
+  return { outcome, isSettled: () => settled };
+}
+
+async function trackedValue<T>(task: ReturnType<typeof track<T>>): Promise<T> {
+  const result = await task.outcome;
+  if ('error' in result) throw result.error;
+  return result.value;
+}
+
+function expectPostgresError(outcome: TrackedOutcome<unknown>, code: string): void {
+  if (!('error' in outcome)) throw new Error(`Expected PostgreSQL error ${code}, but the operation succeeded`);
+  expect(outcome.error).toMatchObject({ code });
+}
+
+describe('Cart, Catalog, and Inventory PostgreSQL integration', () => {
   let dataSource: DataSource;
   let app: INestApplication<App>;
   let jwt: JwtService;
@@ -121,11 +156,40 @@ describe('Cart PostgreSQL integration', () => {
     return variantId;
   }
 
-  async function createWarehouse(sellerId: string, name = 'Cart PG Warehouse'): Promise<string> {
+  async function createWarehouse(sellerId: string, name = 'Cart PG Warehouse', isPrimary = false): Promise<string> {
     const id = randomUUID();
-    await dataSource.query(`INSERT INTO "warehouses" ("id","seller_id","name","address","latitude","longitude")
-      VALUES ($1,$2,$3,'Integration test address',41.3111,69.2797)`, [id, sellerId, name]);
+    await dataSource.query(`INSERT INTO "warehouses" ("id","seller_id","name","address","latitude","longitude","is_primary")
+      VALUES ($1,$2,$3,'Integration test address',41.3111,69.2797,$4)`, [id, sellerId, name, isPrimary]);
     return id;
+  }
+
+  async function createUserOnly(): Promise<string> {
+    const userId = randomUUID();
+    const phone = `+99890${String(randomInt(1_000_000, 9_999_999))}`;
+    await dataSource.query(
+      'INSERT INTO "users" ("id", "phone", "isActive") VALUES ($1, $2, true)',
+      [userId, phone],
+    );
+    return userId;
+  }
+
+  async function assertInventoryLedgerMatchesBalances(variantId: string, warehouseIds: string[]) {
+    const rows = await dataSource.query(`
+      SELECT wi."warehouse_id", wi."on_hand_quantity",
+        COALESCE(sum(m."quantity_delta"), 0) AS "ledger_quantity"
+      FROM "warehouse_inventories" wi
+      LEFT JOIN "inventory_movements" m USING ("warehouse_id", "variant_id")
+      WHERE wi."variant_id"=$1 AND wi."warehouse_id"=ANY($2::uuid[])
+      GROUP BY wi."warehouse_id", wi."on_hand_quantity"
+      ORDER BY wi."warehouse_id"
+    `, [variantId, warehouseIds]) as Array<{
+      warehouse_id: string;
+      on_hand_quantity: number;
+      ledger_quantity: number | string;
+    }>;
+    expect(rows.every((row) => row.on_hand_quantity >= 0)).toBe(true);
+    expect(rows.every((row) => row.on_hand_quantity === Number(row.ledger_quantity))).toBe(true);
+    return rows;
   }
 
   async function cartRows(userId: string) {
@@ -147,13 +211,469 @@ describe('Cart PostgreSQL integration', () => {
     return new ProductsService(dataSource, new ProductAttributeValuesService(dataSource, new CategoryAttributesService(dataSource)));
   }
 
+  function productRevisionsService() {
+    return new ProductRevisionsService(dataSource, new ProductAttributeValuesService(dataSource, new CategoryAttributesService(dataSource)));
+  }
+
+  async function createVariantArchiveRevision(fixture: CatalogFixture): Promise<{
+    service: ProductRevisionsService;
+    revisionId: string;
+  }> {
+    const siblingVariantId = await createVariant(fixture.productId);
+    await dataSource.query('UPDATE "product_variants" SET "is_default"=true WHERE "id"=$1', [fixture.variantId]);
+    const service = productRevisionsService();
+    const revision = await service.create(fixture.userId, fixture.productId, {
+      variants: [
+        { id: fixture.variantId, name: 'Test Variant', isDefault: true, isArchived: true },
+        { id: siblingVariantId, name: 'Sibling Variant', isDefault: false, isArchived: false },
+      ],
+    });
+    return { service, revisionId: String(revision.id) };
+  }
+
+  async function createNewVariantRevision(fixture: CatalogFixture, stock = 0): Promise<{
+    service: ProductRevisionsService;
+    revisionId: string;
+  }> {
+    await dataSource.query(
+      'UPDATE "seller_profiles" SET "variant_limit"=10 WHERE "id"=$1', [fixture.sellerId],
+    );
+    const service = productRevisionsService();
+    const revision = await service.create(fixture.userId, fixture.productId, {
+      variants: [
+        { id: fixture.variantId, name: 'Test Variant', isDefault: true, isArchived: false },
+        { name: 'Revision Variant', priceUzs: 2200, stock, isDefault: false, isArchived: false },
+      ],
+    });
+    return { service, revisionId: String(revision.id) };
+  }
+
+  async function completeLegacyCutover(fixture: CatalogFixture): Promise<string> {
+    const inventory = new InventoryService(dataSource);
+    const warehouse = await inventory.createWarehouse(fixture.userId, {
+      name: 'Revision cutover warehouse',
+      address: 'Integration test address',
+      latitude: 41.3111,
+      longitude: 69.2797,
+    });
+    await inventory.adminUpdateWarehouse(warehouse.id, { isActive: true, isPrimary: true });
+    const preview = await inventory.previewLegacyStock(fixture.userId, warehouse.id);
+    await inventory.migrateLegacyStock(fixture.userId, warehouse.id, preview.variants.map((row) => ({
+      variantId: String(row.variantId),
+      legacyStock: Number(row.legacyStock),
+    })));
+    return warehouse.id;
+  }
+
+  async function holdRowLock(table: 'products' | 'categories' | 'product_variants' | 'seller_profiles', id: string): Promise<{ runner: QueryRunner; pid: number }> {
+    const runner = dataSource.createQueryRunner();
+    let connected = false;
+    try {
+      await runner.connect();
+      connected = true;
+      await runner.startTransaction();
+      const rows = await runner.query(`SELECT "id" FROM "${table}" WHERE "id"=$1 FOR UPDATE`, [id]) as Array<{ id: string }>;
+      if (!rows.length) throw new Error(`Cannot acquire test blocker row in ${table}`);
+      const backend = await runner.query('SELECT pg_backend_pid() AS pid') as Array<{ pid: number }>;
+      return { runner, pid: Number(backend[0]?.pid) };
+    } catch (error) {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      if (connected && !runner.isReleased) await runner.release();
+      throw error;
+    }
+  }
+
+  async function readLockWaiters(): Promise<LockWaiter[]> {
+    return await dataSource.query(`
+      SELECT activity.pid, activity.wait_event_type, activity.query,
+        pg_blocking_pids(activity.pid) AS blocking_pids
+      FROM pg_stat_activity activity
+      WHERE activity.datname=current_database()
+        AND activity.pid<>pg_backend_pid()
+        AND activity.wait_event_type='Lock'
+      ORDER BY activity.pid
+    `) as LockWaiter[];
+  }
+
+  async function waitForBlockedBackend(
+    blockerPid: number,
+    operation: string,
+    isSettled: () => boolean,
+  ): Promise<LockWaiter> {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (isSettled()) throw new Error(`${operation} settled before PostgreSQL reported its lock wait`);
+      const waiters = await readLockWaiters();
+      const waiter = waiters.find((entry) => entry.blocking_pids.some((pid) => Number(pid) === blockerPid));
+      if (waiter) return waiter;
+      await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+    }
+    throw new Error(`Timed out waiting for PostgreSQL lock wait: ${operation}`);
+  }
+
+  async function runLockOrderedRace<TFirst, TSecond>(input: {
+    blockerTable: 'products' | 'categories' | 'product_variants';
+    blockerId: string;
+    firstOperation: () => Promise<TFirst>;
+    firstWaitQuery: string;
+    secondOperation: () => Promise<TSecond>;
+    secondWaitQuery: string;
+  }): Promise<{ first: TFirst; second: TSecond }> {
+    const blocker = await holdRowLock(input.blockerTable, input.blockerId);
+    const pending: Promise<unknown>[] = [];
+    try {
+      const firstTask = track(input.firstOperation());
+      pending.push(firstTask.outcome);
+      const firstWaiter = await waitForBlockedBackend(blocker.pid, 'first operation', firstTask.isSettled);
+      expect(firstWaiter.wait_event_type).toBe('Lock');
+      expect(firstWaiter.query?.toLowerCase()).toContain(input.firstWaitQuery.toLowerCase());
+
+      const secondTask = track(input.secondOperation());
+      pending.push(secondTask.outcome);
+      const secondWaiter = await waitForBlockedBackend(firstWaiter.pid, 'second operation waiting behind the first', secondTask.isSettled);
+      expect(secondWaiter.wait_event_type).toBe('Lock');
+      expect(secondWaiter.query?.toLowerCase()).toContain(input.secondWaitQuery.toLowerCase());
+      expect(secondWaiter.blocking_pids.map(Number)).toContain(firstWaiter.pid);
+
+      await blocker.runner.commitTransaction();
+      const [first, second] = await Promise.all([trackedValue(firstTask), trackedValue(secondTask)]);
+      return { first, second };
+    } finally {
+      if (blocker.runner.isTransactionActive) await blocker.runner.rollbackTransaction();
+      await Promise.allSettled(pending);
+      if (!blocker.runner.isReleased) await blocker.runner.release();
+    }
+  }
+
+  async function createInventoryUpdateBarrier(warehouseId: string, variantId: string) {
+    const lockKey = randomInt(1, 2_000_000_000);
+    const suffix = randomUUID().replaceAll('-', '');
+    const functionName = `test_inventory_update_barrier_${suffix}`;
+    const triggerName = `test_inventory_update_barrier_${suffix}`;
+    const runner = dataSource.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    const backend = await runner.query('SELECT pg_backend_pid() AS pid') as Array<{ pid: number }>;
+    await runner.query('SELECT pg_advisory_xact_lock($1, $2)', [31_701, lockKey]);
+    try {
+      await dataSource.query(`CREATE FUNCTION "${functionName}"() RETURNS trigger AS $$
+        BEGIN
+          PERFORM pg_advisory_xact_lock(TG_ARGV[0]::integer, TG_ARGV[1]::integer);
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql`);
+      await dataSource.query(`CREATE TRIGGER "${triggerName}" AFTER UPDATE ON "warehouse_inventories"
+        FOR EACH ROW WHEN (NEW."warehouse_id"='${warehouseId}'::uuid AND NEW."variant_id"='${variantId}'::uuid)
+        EXECUTE FUNCTION "${functionName}"('31701','${lockKey}')`);
+    } catch (error) {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      if (!runner.isReleased) await runner.release();
+      await dataSource.query(`DROP TRIGGER IF EXISTS "${triggerName}" ON "warehouse_inventories"`);
+      await dataSource.query(`DROP FUNCTION IF EXISTS "${functionName}"()`);
+      throw error;
+    }
+    return {
+      runner,
+      pid: Number(backend[0]?.pid),
+      cleanup: async () => {
+        await dataSource.query(`DROP TRIGGER IF EXISTS "${triggerName}" ON "warehouse_inventories"`);
+        await dataSource.query(`DROP FUNCTION IF EXISTS "${functionName}"()`);
+      },
+    };
+  }
+
+  async function assertInventoryBalanceLockedBy(
+    blockerPid: number,
+    warehouseId: string,
+    variantId: string,
+  ): Promise<void> {
+    const probe = dataSource.createQueryRunner();
+    let connected = false;
+    let probePid = 0;
+    let queryTask: ReturnType<typeof track<unknown>> | undefined;
+    try {
+      await probe.connect();
+      connected = true;
+      await probe.startTransaction();
+      const backend = await probe.query('SELECT pg_backend_pid() AS pid') as Array<{ pid: number }>;
+      probePid = Number(backend[0]?.pid);
+      queryTask = track(probe.query(
+        'SELECT "id" FROM "warehouse_inventories" WHERE "warehouse_id"=$1 AND "variant_id"=$2 FOR UPDATE',
+        [warehouseId, variantId],
+      ));
+      const waiter = await waitForBlockedBackend(blockerPid, 'inventory balance lock probe', queryTask.isSettled);
+      expect(waiter.wait_event_type).toBe('Lock');
+      expect(waiter.query?.toLowerCase()).toContain('from "warehouse_inventories"');
+      expect(waiter.query?.toLowerCase()).toContain('for update');
+      const cancelled = await dataSource.query('SELECT pg_cancel_backend($1) AS cancelled', [probePid]) as Array<{ cancelled: boolean }>;
+      expect(cancelled[0]?.cancelled).toBe(true);
+      const outcome = await queryTask.outcome;
+      expect('error' in outcome).toBe(true);
+    } finally {
+      if (connected && probe.isTransactionActive) await probe.rollbackTransaction();
+      if (connected && !probe.isReleased) await probe.release();
+    }
+  }
+
+  async function runInventoryBalanceRace<TFirst, TSecond>(input: {
+    warehouseId: string;
+    variantId: string;
+    firstOperation: () => Promise<TFirst>;
+    secondOperation: () => Promise<TSecond>;
+    secondWaitQuery: string;
+  }): Promise<{ first: TrackedOutcome<TFirst>; second: TrackedOutcome<TSecond> }> {
+    const barrier = await createInventoryUpdateBarrier(input.warehouseId, input.variantId);
+    const pending: Promise<unknown>[] = [];
+    try {
+      const firstTask = track(input.firstOperation());
+      pending.push(firstTask.outcome);
+      const firstWaiter = await waitForBlockedBackend(barrier.pid, 'first inventory writer at the balance barrier', firstTask.isSettled);
+      expect(firstWaiter.wait_event_type).toBe('Lock');
+      expect(firstWaiter.query?.toLowerCase()).toContain('update "warehouse_inventories"');
+      await assertInventoryBalanceLockedBy(firstWaiter.pid, input.warehouseId, input.variantId);
+
+      const secondTask = track(input.secondOperation());
+      pending.push(secondTask.outcome);
+      const secondWaiter = await waitForBlockedBackend(firstWaiter.pid, 'second inventory writer waiting behind the first', secondTask.isSettled);
+      expect(secondWaiter.wait_event_type).toBe('Lock');
+      expect(secondWaiter.query?.toLowerCase()).toContain(input.secondWaitQuery.toLowerCase());
+      expect(secondWaiter.blocking_pids.map(Number)).toContain(firstWaiter.pid);
+
+      await barrier.runner.commitTransaction();
+      return { first: await firstTask.outcome, second: await secondTask.outcome };
+    } finally {
+      if (barrier.runner.isTransactionActive) await barrier.runner.rollbackTransaction();
+      await Promise.allSettled(pending);
+      await barrier.cleanup();
+      if (!barrier.runner.isReleased) await barrier.runner.release();
+    }
+  }
+
+  async function runAdvisoryLockRace<TFirst, TSecond>(input: {
+    lockKey: string;
+    firstOperation: () => Promise<TFirst>;
+    secondOperation: () => Promise<TSecond>;
+  }): Promise<{ first: TrackedOutcome<TFirst>; second: TrackedOutcome<TSecond> }> {
+    const runner = dataSource.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    const backend = await runner.query('SELECT pg_backend_pid() AS pid') as Array<{ pid: number }>;
+    const blockerPid = Number(backend[0]?.pid);
+    await runner.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [input.lockKey]);
+    const pending: Promise<unknown>[] = [];
+    try {
+      const firstTask = track(input.firstOperation());
+      pending.push(firstTask.outcome);
+      const firstWaiter = await waitForBlockedBackend(blockerPid, 'first idempotent inventory writer', firstTask.isSettled);
+      expect(firstWaiter.wait_event_type).toBe('Lock');
+      expect(firstWaiter.query?.toLowerCase()).toContain('pg_advisory_xact_lock');
+
+      const secondTask = track(input.secondOperation());
+      pending.push(secondTask.outcome);
+      const secondWaiter = await waitForBlockedBackend(firstWaiter.pid, 'duplicate inventory writer waiting for the first', secondTask.isSettled);
+      expect(secondWaiter.wait_event_type).toBe('Lock');
+      expect(secondWaiter.query?.toLowerCase()).toContain('pg_advisory_xact_lock');
+      expect(secondWaiter.blocking_pids.map(Number)).toContain(firstWaiter.pid);
+
+      await runner.commitTransaction();
+      return { first: await firstTask.outcome, second: await secondTask.outcome };
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await Promise.allSettled(pending);
+      if (!runner.isReleased) await runner.release();
+    }
+  }
+
+  async function createCartMutationBarrier(variantId: string) {
+    const lockKey = randomInt(1, 2_000_000_000);
+    const suffix = randomUUID().replaceAll('-', '');
+    const functionName = `test_cart_mutation_barrier_${suffix}`;
+    const triggerName = `test_cart_mutation_barrier_${suffix}`;
+    const runner = dataSource.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    const backend = await runner.query('SELECT pg_backend_pid() AS pid') as Array<{ pid: number }>;
+    await runner.query('SELECT pg_advisory_xact_lock($1, $2)', [31_703, lockKey]);
+    try {
+      await dataSource.query(`CREATE FUNCTION "${functionName}"() RETURNS trigger AS $$
+        BEGIN
+          PERFORM pg_advisory_xact_lock(TG_ARGV[0]::integer, TG_ARGV[1]::integer);
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql`);
+      await dataSource.query(`CREATE TRIGGER "${triggerName}" AFTER INSERT OR UPDATE ON "cart_items"
+        FOR EACH ROW WHEN (NEW."variant_id"='${variantId}'::uuid)
+        EXECUTE FUNCTION "${functionName}"('31703','${lockKey}')`);
+    } catch (error) {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      if (!runner.isReleased) await runner.release();
+      await dataSource.query(`DROP TRIGGER IF EXISTS "${triggerName}" ON "cart_items"`);
+      await dataSource.query(`DROP FUNCTION IF EXISTS "${functionName}"()`);
+      throw error;
+    }
+    return {
+      runner,
+      pid: Number(backend[0]?.pid),
+      cleanup: async () => {
+        await dataSource.query(`DROP TRIGGER IF EXISTS "${triggerName}" ON "cart_items"`);
+        await dataSource.query(`DROP FUNCTION IF EXISTS "${functionName}"()`);
+      },
+    };
+  }
+
+  async function assertCatalogRowLockedBy(
+    blockerPid: number,
+    table: 'products' | 'product_variants',
+    id: string,
+  ): Promise<void> {
+    const probe = dataSource.createQueryRunner();
+    let connected = false;
+    let probePid = 0;
+    let queryTask: ReturnType<typeof track<unknown>> | undefined;
+    try {
+      await probe.connect();
+      connected = true;
+      await probe.startTransaction();
+      const backend = await probe.query('SELECT pg_backend_pid() AS pid') as Array<{ pid: number }>;
+      probePid = Number(backend[0]?.pid);
+      queryTask = track(probe.query(`SELECT "id" FROM "${table}" WHERE "id"=$1 FOR UPDATE`, [id]));
+      const waiter = await waitForBlockedBackend(blockerPid, `${table} lock probe`, queryTask.isSettled);
+      expect(waiter.wait_event_type).toBe('Lock');
+      expect(waiter.query?.toLowerCase()).toContain(`from "${table}"`);
+      expect(waiter.query?.toLowerCase()).toContain('for update');
+      const cancelled = await dataSource.query('SELECT pg_cancel_backend($1) AS cancelled', [probePid]) as Array<{ cancelled: boolean }>;
+      expect(cancelled[0]?.cancelled).toBe(true);
+      const outcome = await queryTask.outcome;
+      expect('error' in outcome).toBe(true);
+    } finally {
+      if (connected && probe.isTransactionActive) await probe.rollbackTransaction();
+      if (connected && !probe.isReleased) await probe.release();
+    }
+  }
+
+  async function runCartMutationFirstDeleteRace<TMutation, TDelete, TGet>(input: {
+    targetTable: 'products' | 'product_variants';
+    targetId: string;
+    variantId: string;
+    mutationOperation: () => Promise<TMutation>;
+    mutationQuery: 'insert into "cart_items"' | 'update "cart_items"';
+    deleteOperation: () => Promise<TDelete>;
+    deleteQuery: string;
+    getOperation: () => Promise<TGet>;
+  }): Promise<{ mutation: TrackedOutcome<TMutation>; deletion: TrackedOutcome<TDelete>; duringGet: TGet }> {
+    const barrier = await createCartMutationBarrier(input.variantId);
+    const deadlocksBefore = await deadlockCount();
+    const pending: Promise<unknown>[] = [];
+    try {
+      const mutationTask = track(input.mutationOperation());
+      pending.push(mutationTask.outcome);
+      const mutationWaiter = await waitForBlockedBackend(barrier.pid, 'Cart mutation at its test barrier', mutationTask.isSettled);
+      expect(mutationWaiter.wait_event_type).toBe('Lock');
+      expect(mutationWaiter.query?.toLowerCase()).toContain(input.mutationQuery);
+      await assertCatalogRowLockedBy(mutationWaiter.pid, input.targetTable, input.targetId);
+
+      const deleteTask = track(input.deleteOperation());
+      pending.push(deleteTask.outcome);
+      const deleteWaiter = await waitForBlockedBackend(mutationWaiter.pid, 'direct hard-delete waiting behind Cart', deleteTask.isSettled);
+      expect(deleteWaiter.wait_event_type).toBe('Lock');
+      expect(deleteWaiter.query?.toLowerCase()).toContain(input.deleteQuery.toLowerCase());
+      expect(deleteWaiter.blocking_pids.map(Number)).toContain(mutationWaiter.pid);
+
+      const duringGet = await input.getOperation();
+      await barrier.runner.commitTransaction();
+      const mutation = await mutationTask.outcome;
+      const deletion = await deleteTask.outcome;
+      expect(await deadlockCount()).toBe(deadlocksBefore);
+      return {
+        mutation,
+        deletion,
+        duringGet,
+      };
+    } finally {
+      if (barrier.runner.isTransactionActive) await barrier.runner.rollbackTransaction();
+      await Promise.allSettled(pending);
+      await barrier.cleanup();
+      if (!barrier.runner.isReleased) await barrier.runner.release();
+    }
+  }
+
+  async function runDeleteQueuedFirstRace<TDelete, TMutation, TGet>(input: {
+    targetTable: 'products' | 'product_variants';
+    targetId: string;
+    deleteOperation: () => Promise<TDelete>;
+    deleteQuery: string;
+    mutationOperation: () => Promise<TMutation>;
+    mutationQuery: string;
+    getOperation: () => Promise<TGet>;
+  }): Promise<{ deletion: TrackedOutcome<TDelete>; mutation: TrackedOutcome<TMutation>; duringGet: TGet }> {
+    const blocker = await holdRowLock(input.targetTable, input.targetId);
+    const deadlocksBefore = await deadlockCount();
+    const pending: Promise<unknown>[] = [];
+    try {
+      const deleteTask = track(input.deleteOperation());
+      pending.push(deleteTask.outcome);
+      const deleteWaiter = await waitForBlockedBackend(blocker.pid, 'direct hard-delete queued on its target row', deleteTask.isSettled);
+      expect(deleteWaiter.wait_event_type).toBe('Lock');
+      expect(deleteWaiter.query?.toLowerCase()).toContain(input.deleteQuery.toLowerCase());
+
+      const mutationTask = track(input.mutationOperation());
+      pending.push(mutationTask.outcome);
+      const mutationWaiter = await waitForBlockedBackend(deleteWaiter.pid, 'Cart write queued behind direct hard-delete', mutationTask.isSettled);
+      expect(mutationWaiter.wait_event_type).toBe('Lock');
+      expect(mutationWaiter.query?.toLowerCase()).toContain(input.mutationQuery.toLowerCase());
+      expect(mutationWaiter.blocking_pids.map(Number)).toContain(deleteWaiter.pid);
+
+      const duringGet = await input.getOperation();
+      await blocker.runner.commitTransaction();
+      const deletion = await deleteTask.outcome;
+      const mutation = await mutationTask.outcome;
+      expect(await deadlockCount()).toBe(deadlocksBefore);
+      return {
+        deletion,
+        mutation,
+        duringGet,
+      };
+    } finally {
+      if (blocker.runner.isTransactionActive) await blocker.runner.rollbackTransaction();
+      await Promise.allSettled(pending);
+      if (!blocker.runner.isReleased) await blocker.runner.release();
+    }
+  }
+
+  async function runGetWhileDeleteQueued<TDelete, TGet>(input: {
+    targetTable: 'products' | 'product_variants';
+    targetId: string;
+    deleteOperation: () => Promise<TDelete>;
+    deleteQuery: string;
+    getOperation: () => Promise<TGet>;
+  }): Promise<{ deletion: TrackedOutcome<TDelete>; get: TGet }> {
+    const blocker = await holdRowLock(input.targetTable, input.targetId);
+    const deadlocksBefore = await deadlockCount();
+    const deleteTask = track(input.deleteOperation());
+    try {
+      const deleteWaiter = await waitForBlockedBackend(blocker.pid, 'direct hard-delete queued before Cart GET', deleteTask.isSettled);
+      expect(deleteWaiter.wait_event_type).toBe('Lock');
+      expect(deleteWaiter.query?.toLowerCase()).toContain(input.deleteQuery.toLowerCase());
+      const get = await input.getOperation();
+      await blocker.runner.commitTransaction();
+      const deletion = await deleteTask.outcome;
+      expect(await deadlockCount()).toBe(deadlocksBefore);
+      return { deletion, get };
+    } finally {
+      if (blocker.runner.isTransactionActive) await blocker.runner.rollbackTransaction();
+      await deleteTask.outcome;
+      if (!blocker.runner.isReleased) await blocker.runner.release();
+    }
+  }
+
   it('applies migrations once, re-runs as a no-op, and Cart rollback leaves other schema intact', async () => {
     const firstRun = await dataSource.runMigrations({ transaction: 'all' });
     expect(firstRun).toEqual([]);
     await expect(dataSource.query(`SELECT to_regclass('public.carts') AS table_name`)).resolves.toEqual([{ table_name: 'carts' }]);
 
-    // Run this before tests create warehouse or movement rows. The inventory
-    // migration intentionally refuses rollback once inventory data exists.
+    // Run this before tests create warehouse or movement rows. The additive
+    // primary/cutover migration and inventory migration both have data guards.
+    await dataSource.undoLastMigration({ transaction: 'all' });
     await dataSource.undoLastMigration({ transaction: 'all' });
     await dataSource.undoLastMigration({ transaction: 'all' });
     const tables = await dataSource.query(`
@@ -169,7 +689,142 @@ describe('Cart PostgreSQL integration', () => {
     expect(rerun.map((migration) => migration.name)).toEqual([
       CreateCarts1796230000000.name,
       'CreateWarehousesAndInventory1796240000000',
+      AddWarehousePrimaryAndSellerInventoryCutover1798444481000.name,
     ]);
+  });
+
+  it('defaults existing/new cutover and primary flags to false and enforces only one active primary per seller', async () => {
+    const first = await createCatalogFixture();
+    const second = await createCatalogFixture();
+    const flags = await dataSource.query(
+      'SELECT "inventory_cutover_completed" FROM "seller_profiles" WHERE "id"=ANY($1::uuid[]) ORDER BY "id"',
+      [[first.sellerId, second.sellerId]],
+    ) as Array<{ inventory_cutover_completed: boolean }>;
+    expect(flags).toEqual([{ inventory_cutover_completed: false }, { inventory_cutover_completed: false }]);
+    const inventory = new InventoryService(dataSource);
+    await expect(inventory.previewLegacyStock(first.userId)).rejects.toBeInstanceOf(ConflictException);
+
+    const primary = await createWarehouse(first.sellerId, 'Active primary', true);
+    await expect(inventory.previewLegacyStock(first.userId)).resolves.toMatchObject({ warehouseId: primary });
+    const inactivePrimary = randomUUID();
+    await dataSource.query(`INSERT INTO "warehouses" ("id","seller_id","name","address","latitude","longitude","is_active","is_primary")
+      VALUES ($1,$2,'Inactive primary','Address',41,69,false,true)`, [inactivePrimary, first.sellerId]);
+    await expect(dataSource.query(`INSERT INTO "warehouses" ("seller_id","name","address","latitude","longitude","is_primary")
+      VALUES ($1,'Duplicate primary','Address',41,69,true)`, [first.sellerId])).rejects.toMatchObject({ code: '23505' });
+    const otherSellerPrimary = await createWarehouse(second.sellerId, 'Other seller primary', true);
+    const warehouseFlags = await dataSource.query(
+      'SELECT "id","is_primary","is_active" FROM "warehouses" WHERE "id"=ANY($1::uuid[]) ORDER BY "id"',
+      [[primary, inactivePrimary, otherSellerPrimary]],
+    ) as Array<{ id: string; is_primary: boolean; is_active: boolean }>;
+    expect(warehouseFlags).toEqual([
+      { id: primary, is_primary: true, is_active: true },
+      { id: inactivePrimary, is_primary: true, is_active: false },
+      { id: otherSellerPrimary, is_primary: true, is_active: true },
+    ].sort((a, b) => a.id.localeCompare(b.id)));
+  });
+
+  it('completes an empty cutover only after an active primary Warehouse is present', async () => {
+    const fixture = await createCatalogFixture();
+    const primary = await createWarehouse(fixture.sellerId, 'Empty cutover primary', true);
+    await dataSource.query('UPDATE "product_variants" SET "inventory_source"=\'warehouse\' WHERE "id"=$1', [fixture.variantId]);
+
+    const inventory = new InventoryService(dataSource);
+    await expect(inventory.migrateLegacyStock(fixture.userId, primary, [])).resolves.toMatchObject({
+      warehouseId: primary, migratedCount: 0, cutoverCompleted: true, variants: [],
+    });
+    const profile = await dataSource.query(
+      'SELECT "inventory_cutover_completed" FROM "seller_profiles" WHERE "id"=$1',
+      [fixture.sellerId],
+    ) as Array<{ inventory_cutover_completed: boolean }>;
+    expect(profile).toEqual([{ inventory_cutover_completed: true }]);
+    const movements = await dataSource.query(
+      'SELECT count(*)::int AS count FROM "inventory_movements" WHERE "warehouse_id"=$1',
+      [primary],
+    ) as Array<{ count: number }>;
+    expect(movements[0].count).toBe(0);
+  });
+
+  it('refuses additive Warehouse/cutover rollback after primary and completed cutover data exist', async () => {
+    const fixture = await createCatalogFixture();
+    const primary = await createWarehouse(fixture.sellerId, 'Rollback guarded primary', true);
+    await dataSource.query('UPDATE "product_variants" SET "inventory_source"=\'warehouse\' WHERE "id"=$1', [fixture.variantId]);
+    await new InventoryService(dataSource).migrateLegacyStock(fixture.userId, primary, []);
+
+    await expect(dataSource.undoLastMigration({ transaction: 'all' }))
+      .rejects.toThrow(/Cannot roll back warehouse primary\/cutover columns/);
+    const retained = await dataSource.query(`SELECT s."inventory_cutover_completed",w."is_primary",
+      to_regclass('public."UQ_warehouses_active_primary_per_seller"') AS "primary_index"
+      FROM "seller_profiles" s JOIN "warehouses" w ON w."seller_id"=s."id"
+      WHERE s."id"=$1 AND w."id"=$2`, [fixture.sellerId, primary]) as Array<{
+        inventory_cutover_completed: boolean; is_primary: boolean; primary_index: string | null;
+      }>;
+    expect(retained).toEqual([{ inventory_cutover_completed: true, is_primary: true, primary_index: '"UQ_warehouses_active_primary_per_seller"' }]);
+  });
+
+  it('creates one inactive primary Warehouse atomically with a seller application and updates it on rejected resubmission', async () => {
+    const userId = await createUserOnly();
+    const sellers = new SellersService(dataSource.getRepository(SellerProfile), dataSource);
+    const application = {
+      businessName: 'P1 Integration Seller',
+      warehouse: { name: 'First warehouse', address: 'First address', latitude: 41.3111, longitude: 69.2797 },
+    };
+    const created = await sellers.applyForProfile(userId, application as never);
+    const rows = await dataSource.query(`SELECT s."id" AS "seller_id",s."approval_status",s."inventory_cutover_completed",
+      w."id" AS "warehouse_id",w."name",w."address",w."latitude",w."longitude",w."is_primary",w."is_active"
+      FROM "seller_profiles" s JOIN "warehouses" w ON w."seller_id"=s."id" WHERE s."user_id"=$1`, [userId]) as Array<{
+        seller_id: string; approval_status: string; inventory_cutover_completed: boolean;
+        warehouse_id: string; name: string; address: string; latitude: string; longitude: string;
+        is_primary: boolean; is_active: boolean;
+      }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      seller_id: created.id,
+      approval_status: 'pending',
+      inventory_cutover_completed: false,
+      name: 'First warehouse',
+      address: 'First address',
+      is_primary: true,
+      is_active: false,
+    });
+    expect(Number(rows[0].latitude)).toBeCloseTo(41.3111, 4);
+    expect(Number(rows[0].longitude)).toBeCloseTo(69.2797, 4);
+
+    await dataSource.query('UPDATE "seller_profiles" SET "approval_status"=\'rejected\' WHERE "id"=$1', [created.id]);
+    const resubmitted = await sellers.applyForProfile(userId, {
+      businessName: 'Updated P1 Integration Seller',
+      warehouse: { name: 'Updated warehouse', address: 'Updated address', latitude: 42, longitude: 70 },
+    } as never);
+    const updated = await dataSource.query('SELECT "id","seller_id","name","address","latitude","longitude","is_primary","is_active" FROM "warehouses" WHERE "seller_id"=$1', [created.id]) as Array<{
+      id: string; seller_id: string; name: string; address: string; latitude: string; longitude: string;
+      is_primary: boolean; is_active: boolean;
+    }>;
+    expect(resubmitted.businessName).toBe('Updated P1 Integration Seller');
+    expect(updated).toHaveLength(1);
+    expect(updated[0]).toMatchObject({
+      id: rows[0].warehouse_id, seller_id: created.id, name: 'Updated warehouse', address: 'Updated address',
+      is_primary: true, is_active: false,
+    });
+    expect(Number(updated[0].latitude)).toBe(42);
+    expect(Number(updated[0].longitude)).toBe(70);
+  });
+
+  it('switches primary Warehouse under SellerProfile and sorted Warehouse locks', async () => {
+    const fixture = await createCatalogFixture();
+    const previous = await createWarehouse(fixture.sellerId, 'Previous primary', true);
+    const next = await createWarehouse(fixture.sellerId, 'Next primary');
+    await dataSource.query('UPDATE "warehouses" SET "is_primary"=true WHERE "id"=$1', [previous]);
+
+    const inventory = new InventoryService(dataSource);
+    await expect(inventory.adminUpdateWarehouse(next, { isPrimary: true, isActive: true }))
+      .resolves.toMatchObject({ id: next, sellerId: fixture.sellerId, isPrimary: true, isActive: true });
+    const rows = await dataSource.query(
+      'SELECT "id","is_primary","is_active" FROM "warehouses" WHERE "id"=ANY($1::uuid[]) ORDER BY "id"',
+      [[previous, next]],
+    ) as Array<{ id: string; is_primary: boolean; is_active: boolean }>;
+    expect(rows).toEqual([
+      { id: previous, is_primary: false, is_active: true },
+      { id: next, is_primary: true, is_active: true },
+    ].sort((a, b) => a.id.localeCompare(b.id)));
   });
 
   it('keeps Cart updates ordered against Product and Variant updates', async () => {
@@ -186,6 +841,285 @@ describe('Cart PostgreSQL integration', () => {
     expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 2 }]);
     const rows = await dataSource.query('SELECT price_uzs FROM product_variants WHERE id=$1', [fixture.variantId]) as Array<{ price_uzs: number }>;
     expect(Number(rows[0].price_uzs)).toBe(2500);
+  });
+
+  it('deterministically lets Cart POST finish before a waiting Variant price update', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'products',
+      blockerId: fixture.productId,
+      firstOperation: () => request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+        .send({ variantId: fixture.variantId, quantity: 1 }),
+      firstWaitQuery: 'from "products"',
+      secondOperation: () => productsService().updateVariantPrice(fixture.userId, fixture.productId, fixture.variantId, { priceUzs: 2500 }),
+      secondWaitQuery: 'seller_profiles',
+    });
+
+    expect(result.first.status).toBe(201);
+    expect(result.first.body.items[0]).toMatchObject({ quantity: 1, unitPriceUzs: 1750, available: true });
+    expect(result.second).toMatchObject({ priceUzs: 2500 });
+    const rows = await dataSource.query('SELECT price_uzs FROM "product_variants" WHERE id=$1', [fixture.variantId]) as Array<{ price_uzs: number }>;
+    expect(Number(rows[0].price_uzs)).toBe(2500);
+    expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 1 }]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items[0]).toMatchObject({ unitPriceUzs: 2500, available: true });
+    expect(await deadlockCount()).toBe(before);
+  });
+
+  it('deterministically lets a Variant price update finish before a waiting Cart POST', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'categories',
+      blockerId: fixture.categoryId,
+      firstOperation: () => productsService().updateVariantPrice(fixture.userId, fixture.productId, fixture.variantId, { priceUzs: 2500 }),
+      firstWaitQuery: 'from categories',
+      secondOperation: () => request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+        .send({ variantId: fixture.variantId, quantity: 1 }),
+      secondWaitQuery: 'seller_profiles',
+    });
+
+    expect(result.first).toMatchObject({ priceUzs: 2500 });
+    expect(result.second.status).toBe(201);
+    expect(result.second.body.items[0]).toMatchObject({ quantity: 1, unitPriceUzs: 2500, available: true });
+    const rows = await dataSource.query('SELECT price_uzs FROM "product_variants" WHERE id=$1', [fixture.variantId]) as Array<{ price_uzs: number }>;
+    expect(Number(rows[0].price_uzs)).toBe(2500);
+    expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 1 }]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items[0]).toMatchObject({ unitPriceUzs: 2500, available: true });
+    expect(await deadlockCount()).toBe(before);
+  });
+
+  it('deterministically lets Cart PATCH finish before an approved Variant archive revision', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const { service, revisionId } = await createVariantArchiveRevision(fixture);
+    await request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+      .send({ variantId: fixture.variantId, quantity: 1 }).expect(201);
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'products',
+      blockerId: fixture.productId,
+      firstOperation: () => request(app.getHttpServer()).patch(`/cart/items/${fixture.variantId}`).set(auth(fixture.userId))
+        .send({ quantity: 2 }),
+      firstWaitQuery: 'from "products"',
+      secondOperation: () => service.approveRevision(revisionId, fixture.userId),
+      secondWaitQuery: 'seller_profiles',
+    });
+
+    expect(result.first.status).toBe(200);
+    expect(result.first.body.items[0]).toMatchObject({ quantity: 2, available: true });
+    expect(result.second).toMatchObject({ status: 'approved' });
+    const archived = await dataSource.query('SELECT is_archived FROM "product_variants" WHERE id=$1', [fixture.variantId]) as Array<{ is_archived: boolean }>;
+    expect(archived[0].is_archived).toBe(true);
+    expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 2 }]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items[0]).toMatchObject({ quantity: 2, available: false, unavailableReason: 'variant_unavailable' });
+    expect(await deadlockCount()).toBe(before);
+  });
+
+  it('deterministically lets a Variant archive revision finish before Cart PATCH', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const { service, revisionId } = await createVariantArchiveRevision(fixture);
+    await request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+      .send({ variantId: fixture.variantId, quantity: 1 }).expect(201);
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'products',
+      blockerId: fixture.productId,
+      firstOperation: () => service.approveRevision(revisionId, fixture.userId),
+      firstWaitQuery: 'from products',
+      secondOperation: () => request(app.getHttpServer()).patch(`/cart/items/${fixture.variantId}`).set(auth(fixture.userId))
+        .send({ quantity: 2 }),
+      secondWaitQuery: 'seller_profiles',
+    });
+
+    expect(result.first).toMatchObject({ status: 'approved' });
+    expect(result.second.status).toBe(409);
+    const archived = await dataSource.query('SELECT is_archived FROM "product_variants" WHERE id=$1', [fixture.variantId]) as Array<{ is_archived: boolean }>;
+    expect(archived[0].is_archived).toBe(true);
+    expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 1 }]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items[0]).toMatchObject({ quantity: 1, available: false, unavailableReason: 'variant_unavailable' });
+    expect(await deadlockCount()).toBe(before);
+  });
+
+  it('approves a pre-cutover revision after the real cutover without creating legacy stock', async () => {
+    const fixture = await createCatalogFixture({ stock: 12 });
+    const { service, revisionId } = await createNewVariantRevision(fixture);
+    const stagedRows = await dataSource.query(
+      'SELECT snapshot FROM "product_revisions" WHERE id=$1', [revisionId],
+    ) as Array<{ snapshot: { variants: Array<{ id: string | null; inventorySource?: string; stock: number }> } }>;
+    const stagedNewVariant = stagedRows[0]?.snapshot.variants.find((item) => item.id === null);
+    expect(stagedNewVariant).toMatchObject({ inventorySource: 'legacy', stock: 0 });
+
+    const warehouseId = await completeLegacyCutover(fixture);
+    await expect(service.approveRevision(revisionId, fixture.userId)).resolves.toMatchObject({ status: 'approved' });
+
+    const insertedRows = await dataSource.query(
+      'SELECT id, inventory_source, stock FROM "product_variants" WHERE product_id=$1 AND id<>$2',
+      [fixture.productId, fixture.variantId],
+    ) as Array<{ id: string; inventory_source: string; stock: number }>;
+    expect(insertedRows).toHaveLength(1);
+    expect(insertedRows[0]).toMatchObject({ inventory_source: 'warehouse', stock: 0 });
+    const balances = await dataSource.query(
+      'SELECT count(*)::int AS count FROM "warehouse_inventories" WHERE warehouse_id=$1 AND variant_id=$2',
+      [warehouseId, insertedRows[0]?.id],
+    ) as Array<{ count: number }>;
+    expect(balances[0]?.count).toBe(0);
+    const sellerRows = await dataSource.query(
+      'SELECT inventory_cutover_completed FROM "seller_profiles" WHERE id=$1', [fixture.sellerId],
+    ) as Array<{ inventory_cutover_completed: boolean }>;
+    expect(sellerRows[0]?.inventory_cutover_completed).toBe(true);
+  });
+
+  it('rejects a post-cutover revision with nonzero new-variant stock without applying any snapshot changes', async () => {
+    const fixture = await createCatalogFixture({ stock: 12 });
+    const { service, revisionId } = await createNewVariantRevision(fixture, 3);
+    await completeLegacyCutover(fixture);
+
+    await expect(service.approveRevision(revisionId, fixture.userId)).rejects.toBeInstanceOf(ConflictException);
+    const revisionRows = await dataSource.query(
+      'SELECT status FROM "product_revisions" WHERE id=$1', [revisionId],
+    ) as Array<{ status: string }>;
+    const productRows = await dataSource.query(
+      'SELECT name FROM "products" WHERE id=$1', [fixture.productId],
+    ) as Array<{ name: string }>;
+    const variantRows = await dataSource.query(
+      'SELECT count(*)::int AS count FROM "product_variants" WHERE product_id=$1', [fixture.productId],
+    ) as Array<{ count: number }>;
+    expect(revisionRows[0]?.status).toBe('pending_review');
+    expect(productRows[0]?.name).toBe('Cart Test Product');
+    expect(variantRows[0]?.count).toBe(1);
+  });
+
+  it('rechecks cutover after waiting for the SellerProfile lock during revision approval', async () => {
+    const fixture = await createCatalogFixture({ stock: 12 });
+    const { service, revisionId } = await createNewVariantRevision(fixture);
+    const blocker = await holdRowLock('seller_profiles', fixture.sellerId);
+    const pending: Promise<unknown>[] = [];
+    try {
+      const approval = track(service.approveRevision(revisionId, fixture.userId));
+      pending.push(approval.outcome);
+      const waiter = await waitForBlockedBackend(blocker.pid, 'revision approval at SellerProfile', approval.isSettled);
+      expect(waiter.wait_event_type).toBe('Lock');
+      expect(waiter.query?.toLowerCase()).toContain('from seller_profiles');
+
+      await blocker.runner.query(
+        'UPDATE "seller_profiles" SET "inventory_cutover_completed"=true WHERE "id"=$1',
+        [fixture.sellerId],
+      );
+      await blocker.runner.commitTransaction();
+      await expect(trackedValue(approval)).resolves.toMatchObject({ status: 'approved' });
+
+      const insertedRows = await dataSource.query(
+        'SELECT inventory_source, stock FROM "product_variants" WHERE product_id=$1 AND id<>$2',
+        [fixture.productId, fixture.variantId],
+      ) as Array<{ inventory_source: string; stock: number }>;
+      expect(insertedRows).toEqual([{ inventory_source: 'warehouse', stock: 0 }]);
+    } finally {
+      if (blocker.runner.isTransactionActive) await blocker.runner.rollbackTransaction();
+      await Promise.allSettled(pending);
+      if (!blocker.runner.isReleased) await blocker.runner.release();
+    }
+  });
+
+  it('deterministically lets Cart POST finish before Product suspend', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const revisions = productRevisionsService();
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'products',
+      blockerId: fixture.productId,
+      firstOperation: () => request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+        .send({ variantId: fixture.variantId, quantity: 1 }),
+      firstWaitQuery: 'from "products"',
+      secondOperation: () => revisions.suspendProduct(fixture.productId, fixture.userId),
+      secondWaitQuery: 'seller_profiles',
+    });
+
+    expect(result.first.status).toBe(201);
+    expect(result.first.body.items[0]).toMatchObject({ quantity: 1, available: true });
+    expect(result.second).toMatchObject({ status: 'suspended' });
+    const product = await dataSource.query('SELECT status FROM "products" WHERE id=$1', [fixture.productId]) as Array<{ status: string }>;
+    expect(product[0].status).toBe('suspended');
+    expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 1 }]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items[0]).toMatchObject({ quantity: 1, available: false, unavailableReason: 'product_unavailable' });
+    expect(await deadlockCount()).toBe(before);
+  });
+
+  it('deterministically lets Product suspend finish before a waiting Cart POST', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const revisions = productRevisionsService();
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'products',
+      blockerId: fixture.productId,
+      firstOperation: () => revisions.suspendProduct(fixture.productId, fixture.userId),
+      firstWaitQuery: 'from products',
+      secondOperation: () => request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+        .send({ variantId: fixture.variantId, quantity: 1 }),
+      secondWaitQuery: 'seller_profiles',
+    });
+
+    expect(result.first).toMatchObject({ status: 'suspended' });
+    expect(result.second.status).toBe(409);
+    const product = await dataSource.query('SELECT status FROM "products" WHERE id=$1', [fixture.productId]) as Array<{ status: string }>;
+    expect(product[0].status).toBe('suspended');
+    expect(await cartRows(fixture.userId)).toEqual([]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items).toEqual([]);
+    expect(await deadlockCount()).toBe(before);
+  });
+
+  it('deterministically lets Cart POST finish before a waiting Category deactivate', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const categories = new CategoriesService(dataSource);
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'products',
+      blockerId: fixture.productId,
+      firstOperation: () => request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+        .send({ variantId: fixture.variantId, quantity: 1 }),
+      firstWaitQuery: 'from "products"',
+      secondOperation: () => categories.archiveCategory(fixture.categoryId),
+      secondWaitQuery: 'from categories',
+    });
+
+    expect(result.first.status).toBe(201);
+    expect(result.first.body.items[0]).toMatchObject({ quantity: 1, available: true });
+    expect(result.second).toBeUndefined();
+    const category = await dataSource.query('SELECT is_active FROM "categories" WHERE id=$1', [fixture.categoryId]) as Array<{ is_active: boolean }>;
+    expect(category[0].is_active).toBe(false);
+    expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 1 }]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items[0]).toMatchObject({ quantity: 1, available: false, unavailableReason: 'category_unavailable' });
+    expect(await deadlockCount()).toBe(before);
+  });
+
+  it('deterministically lets Category deactivate finish before a waiting Cart POST', async () => {
+    const fixture = await createCatalogFixture({ stock: 30 });
+    const categories = new CategoriesService(dataSource);
+    const before = await deadlockCount();
+    const result = await runLockOrderedRace({
+      blockerTable: 'categories',
+      blockerId: fixture.categoryId,
+      firstOperation: () => categories.archiveCategory(fixture.categoryId),
+      firstWaitQuery: 'from categories',
+      secondOperation: () => request(app.getHttpServer()).post('/cart/items').set(auth(fixture.userId))
+        .send({ variantId: fixture.variantId, quantity: 1 }),
+      secondWaitQuery: 'from categories',
+    });
+
+    expect(result.first).toBeUndefined();
+    expect(result.second.status).toBe(409);
+    const category = await dataSource.query('SELECT is_active FROM "categories" WHERE id=$1', [fixture.categoryId]) as Array<{ is_active: boolean }>;
+    expect(category[0].is_active).toBe(false);
+    expect(await cartRows(fixture.userId)).toEqual([]);
+    const cart = await request(app.getHttpServer()).get('/cart').set(auth(fixture.userId)).expect(200);
+    expect(cart.body.items).toEqual([]);
+    expect(await deadlockCount()).toBe(before);
   });
 
   it('keeps Product creation ordered against Cart operations', async () => {
@@ -209,10 +1143,17 @@ describe('Cart PostgreSQL integration', () => {
     const inventory = new InventoryService(dataSource);
     await inventory.adjustInventory(fixture.userId, warehouseId, { variantId: fixture.variantId, quantityDelta: 10, reason: 'opening stock', idempotencyKey: `opening-${randomUUID()}` });
     const before = await deadlockCount();
-    await Promise.all([
-      inventory.adjustInventory(fixture.userId, warehouseId, { variantId: fixture.variantId, quantityDelta: 2, reason: 'parallel adjustment', idempotencyKey: `adjust-${randomUUID()}` }),
-      productsService().updateVariantPrice(fixture.userId, fixture.productId, fixture.variantId, { priceUzs: 3100 }),
-    ]);
+    const results = await runLockOrderedRace({
+      blockerTable: 'products',
+      blockerId: fixture.productId,
+      firstOperation: () => inventory.adjustInventory(fixture.userId, warehouseId, {
+        variantId: fixture.variantId, quantityDelta: 2, reason: 'parallel adjustment', idempotencyKey: `adjust-${randomUUID()}`,
+      }),
+      firstWaitQuery: 'from products',
+      secondOperation: () => productsService().updateVariantPrice(fixture.userId, fixture.productId, fixture.variantId, { priceUzs: 3100 }),
+      secondWaitQuery: 'from categories',
+    });
+    expect(results.first.quantity).toBe(12);
     expect(await deadlockCount()).toBe(before);
     const balances = await dataSource.query(`SELECT wi.on_hand_quantity,COALESCE(sum(m.quantity_delta),0) AS ledger FROM warehouse_inventories wi JOIN inventory_movements m USING (warehouse_id,variant_id) WHERE wi.warehouse_id=$1 AND wi.variant_id=$2 GROUP BY wi.on_hand_quantity`, [warehouseId, fixture.variantId]) as Array<{ on_hand_quantity: number; ledger: number }>;
     expect(Number(balances[0].on_hand_quantity)).toBe(12);
@@ -227,10 +1168,19 @@ describe('Cart PostgreSQL integration', () => {
     const inventory = new InventoryService(dataSource);
     await inventory.adjustInventory(fixture.userId, source, { variantId: fixture.variantId, quantityDelta: 10, reason: 'opening stock', idempotencyKey: `opening-${randomUUID()}` });
     const before = await deadlockCount();
-    await Promise.all([
-      inventory.transferInventory(fixture.userId, source, { destinationWarehouseId: destination, variantId: fixture.variantId, quantity: 4, reason: 'parallel transfer', idempotencyKey: `transfer-${randomUUID()}` }),
-      inventory.adjustInventory(fixture.userId, source, { variantId: fixture.variantId, quantityDelta: 2, reason: 'parallel adjustment', idempotencyKey: `adjust-${randomUUID()}` }),
-    ]);
+    const results = await runInventoryBalanceRace({
+      warehouseId: source,
+      variantId: fixture.variantId,
+      firstOperation: () => inventory.transferInventory(fixture.userId, source, {
+        destinationWarehouseId: destination, variantId: fixture.variantId, quantity: 4, reason: 'parallel transfer', idempotencyKey: `transfer-${randomUUID()}`,
+      }),
+      secondOperation: () => inventory.adjustInventory(fixture.userId, source, {
+        variantId: fixture.variantId, quantityDelta: 2, reason: 'parallel adjustment', idempotencyKey: `adjust-${randomUUID()}`,
+      }),
+      secondWaitQuery: 'from "warehouses" w',
+    });
+    expect('value' in results.first).toBe(true);
+    expect('value' in results.second).toBe(true);
     expect(await deadlockCount()).toBe(before);
     const rows = await dataSource.query(`SELECT wi.on_hand_quantity,COALESCE(sum(m.quantity_delta),0) AS ledger FROM warehouse_inventories wi JOIN inventory_movements m USING (warehouse_id,variant_id) WHERE wi.variant_id=$1 GROUP BY wi.warehouse_id,wi.on_hand_quantity ORDER BY wi.warehouse_id`, [fixture.variantId]) as Array<{ on_hand_quantity: number; ledger: number }>;
     expect(rows.map((row) => Number(row.on_hand_quantity)).sort((a, b) => a - b)).toEqual([4, 8]);
@@ -318,6 +1268,120 @@ describe('Cart PostgreSQL integration', () => {
     expect(count[0].count).toBe(0);
   });
 
+  const hardDeleteTargets = [
+    { name: 'Product', table: 'products' as const, sqlState: '23503' },
+    { name: 'ProductVariant', table: 'product_variants' as const, sqlState: 'P0001' },
+  ] as const;
+  const cartWrites = [
+    { name: 'POST', query: 'insert into "cart_items"', duringQuantity: 0, finalQuantity: 1 },
+    { name: 'PATCH', query: 'update "cart_items"', duringQuantity: 1, finalQuantity: 2 },
+  ] as const;
+
+  for (const target of hardDeleteTargets) {
+    for (const write of cartWrites) {
+      it(`DB constraint: Cart ${write.name} locks first, then direct ${target.name} hard-delete is rejected`, async () => {
+        const fixture = await createCatalogFixture();
+        const token = auth(fixture.userId);
+        const targetId = target.table === 'products' ? fixture.productId : fixture.variantId;
+        if (write.name === 'PATCH') {
+          await request(app.getHttpServer()).post('/cart/items').set(token)
+            .send({ variantId: fixture.variantId, quantity: 1 }).expect(201);
+        }
+        const mutationOperation = () => write.name === 'POST'
+          ? request(app.getHttpServer()).post('/cart/items').set(token).send({ variantId: fixture.variantId, quantity: 1 })
+          : request(app.getHttpServer()).patch(`/cart/items/${fixture.variantId}`).set(token).send({ quantity: 2 });
+        const deleteOperation = () => dataSource.query(`DELETE FROM "${target.table}" WHERE "id"=$1`, [targetId]);
+        const result = await runCartMutationFirstDeleteRace({
+          targetTable: target.table,
+          targetId,
+          variantId: fixture.variantId,
+          mutationOperation,
+          mutationQuery: write.query,
+          deleteOperation,
+          deleteQuery: `DELETE FROM "${target.table}"`,
+          getOperation: () => request(app.getHttpServer()).get('/cart').set(token),
+        });
+
+        expectPostgresError(result.deletion, target.sqlState);
+        expect('value' in result.mutation).toBe(true);
+        if (!('value' in result.mutation)) throw new Error('Expected Cart mutation to finish before the direct delete rejection');
+        expect((result.mutation.value as { status: number }).status).toBe(write.name === 'POST' ? 201 : 200);
+        expect((result.duringGet as { status: number }).status).toBe(200);
+        const duringItems = (result.duringGet as { body: { items: Array<{ variantId: string; quantity: number }> } }).body.items;
+        expect(duringItems.map((item) => item.quantity)).toEqual(write.name === 'POST' ? [] : [write.duringQuantity]);
+
+        const targetRows = await dataSource.query(`SELECT count(*)::int AS count FROM "${target.table}" WHERE "id"=$1`, [targetId]) as Array<{ count: number }>;
+        expect(targetRows[0].count).toBe(1);
+        expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: write.finalQuantity }]);
+        const finalGet = await request(app.getHttpServer()).get('/cart').set(token).expect(200);
+        expect(finalGet.body.items).toHaveLength(1);
+        expect(finalGet.body.items[0]).toMatchObject({ variantId: fixture.variantId, quantity: write.finalQuantity, available: true });
+      });
+
+      it(`DB constraint: direct ${target.name} hard-delete queues first, then Cart ${write.name} waits and succeeds`, async () => {
+        const fixture = await createCatalogFixture();
+        const token = auth(fixture.userId);
+        const targetId = target.table === 'products' ? fixture.productId : fixture.variantId;
+        if (write.name === 'PATCH') {
+          await request(app.getHttpServer()).post('/cart/items').set(token)
+            .send({ variantId: fixture.variantId, quantity: 1 }).expect(201);
+        }
+        const mutationOperation = () => write.name === 'POST'
+          ? request(app.getHttpServer()).post('/cart/items').set(token).send({ variantId: fixture.variantId, quantity: 1 })
+          : request(app.getHttpServer()).patch(`/cart/items/${fixture.variantId}`).set(token).send({ quantity: 2 });
+        const deleteOperation = () => dataSource.query(`DELETE FROM "${target.table}" WHERE "id"=$1`, [targetId]);
+        const result = await runDeleteQueuedFirstRace({
+          targetTable: target.table,
+          targetId,
+          deleteOperation,
+          deleteQuery: `DELETE FROM "${target.table}"`,
+          mutationOperation,
+          mutationQuery: `FROM "${target.table}"`,
+          getOperation: () => request(app.getHttpServer()).get('/cart').set(token),
+        });
+
+        expectPostgresError(result.deletion, target.sqlState);
+        expect('value' in result.mutation).toBe(true);
+        if (!('value' in result.mutation)) throw new Error('Expected Cart mutation to continue after the direct delete rejection');
+        expect((result.mutation.value as { status: number }).status).toBe(write.name === 'POST' ? 201 : 200);
+        expect((result.duringGet as { status: number }).status).toBe(200);
+        const duringItems = (result.duringGet as { body: { items: Array<{ variantId: string; quantity: number }> } }).body.items;
+        expect(duringItems.map((item) => item.quantity)).toEqual(write.name === 'POST' ? [] : [write.duringQuantity]);
+
+        const targetRows = await dataSource.query(`SELECT count(*)::int AS count FROM "${target.table}" WHERE "id"=$1`, [targetId]) as Array<{ count: number }>;
+        expect(targetRows[0].count).toBe(1);
+        expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: write.finalQuantity }]);
+        const finalGet = await request(app.getHttpServer()).get('/cart').set(token).expect(200);
+        expect(finalGet.body.items).toHaveLength(1);
+        expect(finalGet.body.items[0]).toMatchObject({ variantId: fixture.variantId, quantity: write.finalQuantity, available: true });
+      });
+    }
+
+    it(`DB constraint: Cart GET remains nonblocking while direct ${target.name} hard-delete is queued`, async () => {
+      const fixture = await createCatalogFixture();
+      const token = auth(fixture.userId);
+      const targetId = target.table === 'products' ? fixture.productId : fixture.variantId;
+      await request(app.getHttpServer()).post('/cart/items').set(token)
+        .send({ variantId: fixture.variantId, quantity: 1 }).expect(201);
+      const result = await runGetWhileDeleteQueued({
+        targetTable: target.table,
+        targetId,
+        deleteOperation: () => dataSource.query(`DELETE FROM "${target.table}" WHERE "id"=$1`, [targetId]),
+        deleteQuery: `DELETE FROM "${target.table}"`,
+        getOperation: () => request(app.getHttpServer()).get('/cart').set(token),
+      });
+      expectPostgresError(result.deletion, target.sqlState);
+      expect((result.get as { status: number }).status).toBe(200);
+      expect((result.get as { body: { items: Array<{ variantId: string; quantity: number }> } }).body.items)
+        .toEqual([expect.objectContaining({ variantId: fixture.variantId, quantity: 1, available: true })]);
+      const targetRows = await dataSource.query(`SELECT count(*)::int AS count FROM "${target.table}" WHERE "id"=$1`, [targetId]) as Array<{ count: number }>;
+      expect(targetRows[0].count).toBe(1);
+      expect(await cartRows(fixture.userId)).toEqual([{ variant_id: fixture.variantId, quantity: 1 }]);
+      const afterDelete = await request(app.getHttpServer()).get('/cart').set(token).expect(200);
+      expect(afterDelete.body.items).toMatchObject([{ variantId: fixture.variantId, quantity: 1, available: true }]);
+    });
+  }
+
   it('serializes simultaneous POSTs for one user and merges the same variant quantity without lost updates', async () => {
     const fixture = await createCatalogFixture({ stock: 20 });
     const token = auth(fixture.userId);
@@ -355,8 +1419,11 @@ describe('Cart PostgreSQL integration', () => {
     await dataSource.query('UPDATE "product_variants" SET "stock" = 2 WHERE "id" = $1', [activeFixture.variantId]);
     await request(app.getHttpServer()).post('/cart/items').set(auth(activeFixture.userId))
       .send({ variantId: activeFixture.variantId, quantity: 1 }).expect(409);
-    await request(app.getHttpServer()).patch(`/cart/items/${activeFixture.variantId}`).set(auth(activeFixture.userId))
-      .send({ quantity: 3 }).expect(409);
+    const unchangedQuantity = await request(app.getHttpServer()).patch(`/cart/items/${activeFixture.variantId}`).set(auth(activeFixture.userId))
+      .send({ quantity: 3 }).expect(200);
+    expect(unchangedQuantity.body.items[0]).toMatchObject({
+      quantity: 3, available: false, unavailableReason: 'insufficient_stock',
+    });
     const list = await request(app.getHttpServer()).get('/cart').set(auth(activeFixture.userId)).expect(200);
     expect(list.body.items[0]).toMatchObject({ available: false, unavailableReason: 'insufficient_stock' });
   });
@@ -418,24 +1485,115 @@ describe('Cart PostgreSQL integration', () => {
     await expect(dataSource.query('TRUNCATE "inventory_movements"')).rejects.toThrow(/append-only/);
   });
 
-  it('serializes parallel adjustments and rolls back an adjustment that would make stock negative', async () => {
+  it('locks the balance row for parallel adjustments and preserves both ledger updates', async () => {
     const fixture = await createCatalogFixture();
     await dataSource.query('UPDATE "product_variants" SET "inventory_source"=\'warehouse\' WHERE "id"=$1', [fixture.variantId]);
     const warehouseId = await createWarehouse(fixture.sellerId);
+    await dataSource.query('INSERT INTO "warehouse_inventories" ("warehouse_id","variant_id","on_hand_quantity") VALUES ($1,$2,0)', [warehouseId, fixture.variantId]);
     const service = new InventoryService(dataSource);
-    const results = await Promise.all([
-      service.adjustInventory(fixture.userId, warehouseId, { variantId: fixture.variantId, quantityDelta: 5, reason: 'receipt one', idempotencyKey: 'adjust-pg-0001' }),
-      service.adjustInventory(fixture.userId, warehouseId, { variantId: fixture.variantId, quantityDelta: 7, reason: 'receipt two', idempotencyKey: 'adjust-pg-0002' }),
-    ]);
-    const observedBalances = results.map((row) => row.quantity).sort((a, b) => a - b);
-    expect([[5, 12], [7, 12]]).toContainEqual(observedBalances);
+    const before = await deadlockCount();
+    const results = await runInventoryBalanceRace({
+      warehouseId,
+      variantId: fixture.variantId,
+      firstOperation: () => service.adjustInventory(fixture.userId, warehouseId, {
+        variantId: fixture.variantId, quantityDelta: 5, reason: 'receipt one', idempotencyKey: `adjust-${randomUUID()}`,
+      }),
+      secondOperation: () => service.adjustInventory(fixture.userId, warehouseId, {
+        variantId: fixture.variantId, quantityDelta: 7, reason: 'receipt two', idempotencyKey: `adjust-${randomUUID()}`,
+      }),
+      secondWaitQuery: 'from "warehouses" w',
+    });
+    expect('value' in results.first).toBe(true);
+    expect('value' in results.second).toBe(true);
+    if (!('value' in results.first) || !('value' in results.second)) throw new Error('Expected both Inventory adjustments to commit');
+    expect(results.first.value.quantity).toBe(5);
+    expect(results.second.value.quantity).toBe(12);
+    expect(await deadlockCount()).toBe(before);
     await expect(service.adjustInventory(fixture.userId, warehouseId, { variantId: fixture.variantId, quantityDelta: -99, reason: 'too much', idempotencyKey: 'adjust-pg-0003' }))
       .rejects.toBeInstanceOf(ConflictException);
     const balances = await dataSource.query('SELECT "on_hand_quantity" FROM "warehouse_inventories" WHERE "warehouse_id"=$1 AND "variant_id"=$2', [warehouseId, fixture.variantId]) as Array<{ on_hand_quantity: number }>;
-    const ledger = await dataSource.query('SELECT "quantity_before"+"quantity_delta"="quantity_after" AS valid FROM "inventory_movements" WHERE "warehouse_id"=$1', [warehouseId]) as Array<{ valid: boolean }>;
+    const ledger = await dataSource.query('SELECT "quantity_before","quantity_delta","quantity_after" FROM "inventory_movements" WHERE "warehouse_id"=$1 ORDER BY "quantity_before"', [warehouseId]) as Array<{ quantity_before: number; quantity_delta: number; quantity_after: number }>;
     expect(balances).toEqual([{ on_hand_quantity: 12 }]);
-    expect(ledger).toHaveLength(2);
-    expect(ledger.every((row) => row.valid)).toBe(true);
+    expect(ledger).toEqual([
+      { quantity_before: 0, quantity_delta: 5, quantity_after: 5 },
+      { quantity_before: 5, quantity_delta: 7, quantity_after: 12 },
+    ]);
+  });
+
+  it('rejects a transfer-out after a concurrent adjustment would leave insufficient stock', async () => {
+    const fixture = await createCatalogFixture();
+    await dataSource.query('UPDATE "product_variants" SET "inventory_source"=\'warehouse\' WHERE "id"=$1', [fixture.variantId]);
+    const source = await createWarehouse(fixture.sellerId, 'Adjustment first source');
+    const destination = await createWarehouse(fixture.sellerId, 'Adjustment first destination');
+    const service = new InventoryService(dataSource);
+    await service.adjustInventory(fixture.userId, source, { variantId: fixture.variantId, quantityDelta: 10, reason: 'opening', idempotencyKey: `opening-${randomUUID()}` });
+    await dataSource.query('INSERT INTO "warehouse_inventories" ("warehouse_id","variant_id","on_hand_quantity") VALUES ($1,$2,0)', [destination, fixture.variantId]);
+    const before = await deadlockCount();
+    const results = await runInventoryBalanceRace({
+      warehouseId: source,
+      variantId: fixture.variantId,
+      firstOperation: () => service.adjustInventory(fixture.userId, source, {
+        variantId: fixture.variantId, quantityDelta: -5, reason: 'first decrease', idempotencyKey: `adjust-${randomUUID()}`,
+      }),
+      secondOperation: () => service.transferInventory(fixture.userId, source, {
+        destinationWarehouseId: destination, variantId: fixture.variantId, quantity: 7, reason: 'competing transfer', idempotencyKey: `transfer-${randomUUID()}`,
+      }),
+      secondWaitQuery: 'from "warehouses" w',
+    });
+    expect('value' in results.first).toBe(true);
+    expect('error' in results.second).toBe(true);
+    if ('error' in results.second) expect(results.second.error).toBeInstanceOf(ConflictException);
+    expect(await deadlockCount()).toBe(before);
+    const balances = await dataSource.query('SELECT "warehouse_id","on_hand_quantity" FROM "warehouse_inventories" WHERE "warehouse_id"=ANY($1::uuid[]) ORDER BY "warehouse_id"', [[source, destination]]) as Array<{ warehouse_id: string; on_hand_quantity: number }>;
+    expect(balances).toHaveLength(2);
+    const balancesByWarehouse = new Map(balances.map((row) => [row.warehouse_id, row.on_hand_quantity]));
+    expect(balancesByWarehouse.get(source)).toBe(5);
+    expect(balancesByWarehouse.get(destination)).toBe(0);
+    const movements = await dataSource.query('SELECT "movement_type","warehouse_id","quantity_delta" FROM "inventory_movements" WHERE "warehouse_id"=ANY($1::uuid[]) ORDER BY "created_at","id"', [[source, destination]]) as Array<{ movement_type: string; warehouse_id: string; quantity_delta: number }>;
+    expect(movements).toHaveLength(2);
+    expect(movements.every((row) => row.warehouse_id === source)).toBe(true);
+    expect(movements.map((row) => row.quantity_delta).sort((a, b) => a - b)).toEqual([-5, 10]);
+    await assertInventoryLedgerMatchesBalances(fixture.variantId, [source, destination]);
+  });
+
+  it('rejects a concurrent adjustment after transfer-out consumes the available stock', async () => {
+    const fixture = await createCatalogFixture();
+    await dataSource.query('UPDATE "product_variants" SET "inventory_source"=\'warehouse\' WHERE "id"=$1', [fixture.variantId]);
+    const source = await createWarehouse(fixture.sellerId, 'Transfer first source');
+    const destination = await createWarehouse(fixture.sellerId, 'Transfer first destination');
+    const service = new InventoryService(dataSource);
+    await service.adjustInventory(fixture.userId, source, { variantId: fixture.variantId, quantityDelta: 10, reason: 'opening', idempotencyKey: `opening-${randomUUID()}` });
+    await dataSource.query('INSERT INTO "warehouse_inventories" ("warehouse_id","variant_id","on_hand_quantity") VALUES ($1,$2,0)', [destination, fixture.variantId]);
+    const before = await deadlockCount();
+    const results = await runInventoryBalanceRace({
+      warehouseId: source,
+      variantId: fixture.variantId,
+      firstOperation: () => service.transferInventory(fixture.userId, source, {
+        destinationWarehouseId: destination, variantId: fixture.variantId, quantity: 7, reason: 'first transfer', idempotencyKey: `transfer-${randomUUID()}`,
+      }),
+      secondOperation: () => service.adjustInventory(fixture.userId, source, {
+        variantId: fixture.variantId, quantityDelta: -5, reason: 'competing decrease', idempotencyKey: `adjust-${randomUUID()}`,
+      }),
+      secondWaitQuery: 'from "warehouses" w',
+    });
+    expect('value' in results.first).toBe(true);
+    expect('error' in results.second).toBe(true);
+    if ('error' in results.second) expect(results.second.error).toBeInstanceOf(ConflictException);
+    expect(await deadlockCount()).toBe(before);
+    const balances = await dataSource.query('SELECT "warehouse_id","on_hand_quantity" FROM "warehouse_inventories" WHERE "warehouse_id"=ANY($1::uuid[]) ORDER BY "warehouse_id"', [[source, destination]]) as Array<{ warehouse_id: string; on_hand_quantity: number }>;
+    expect(balances).toHaveLength(2);
+    const balancesByWarehouse = new Map(balances.map((row) => [row.warehouse_id, row.on_hand_quantity]));
+    expect(balancesByWarehouse.get(source)).toBe(3);
+    expect(balancesByWarehouse.get(destination)).toBe(7);
+    const movements = await dataSource.query('SELECT "movement_type","warehouse_id","quantity_delta" FROM "inventory_movements" WHERE "warehouse_id"=ANY($1::uuid[]) ORDER BY "created_at","id"', [[source, destination]]) as Array<{ movement_type: string; warehouse_id: string; quantity_delta: number }>;
+    expect(movements).toHaveLength(3);
+    expect(movements.filter((row) => row.movement_type === 'transfer_out')).toEqual([
+      { movement_type: 'transfer_out', warehouse_id: source, quantity_delta: -7 },
+    ]);
+    expect(movements.filter((row) => row.movement_type === 'transfer_in')).toEqual([
+      { movement_type: 'transfer_in', warehouse_id: destination, quantity_delta: 7 },
+    ]);
+    await assertInventoryLedgerMatchesBalances(fixture.variantId, [source, destination]);
   });
 
   it('keeps paired transfer entries atomic and preserves stock on parallel opposite moves', async () => {
@@ -472,28 +1630,48 @@ describe('Cart PostgreSQL integration', () => {
       return Number(rows[0].deadlocks);
     };
     const deadlocksBefore = await readDeadlocks();
-    const results = await Promise.all([
-      service.transferInventory(fixture.userId, a, { destinationWarehouseId: b, variantId: fixture.variantId, quantity: 6, reason: 'A to B', idempotencyKey: 'transfer-race-a-0001' }),
-      service.transferInventory(fixture.userId, b, { destinationWarehouseId: a, variantId: fixture.variantId, quantity: 6, reason: 'B to A', idempotencyKey: 'transfer-race-b-0001' }),
-    ]);
-    expect(results).toHaveLength(2);
+    const results = await runInventoryBalanceRace({
+      warehouseId: a,
+      variantId: fixture.variantId,
+      firstOperation: () => service.transferInventory(fixture.userId, a, {
+        destinationWarehouseId: b, variantId: fixture.variantId, quantity: 6, reason: 'A to B', idempotencyKey: `transfer-${randomUUID()}`,
+      }),
+      secondOperation: () => service.transferInventory(fixture.userId, b, {
+        destinationWarehouseId: a, variantId: fixture.variantId, quantity: 6, reason: 'B to A', idempotencyKey: `transfer-${randomUUID()}`,
+      }),
+      secondWaitQuery: 'from "warehouses" w',
+    });
+    expect('value' in results.first).toBe(true);
+    expect('value' in results.second).toBe(true);
+    if (!('value' in results.first) || !('value' in results.second)) throw new Error('Expected both opposite transfers to commit');
     const deadlocksAfter = await readDeadlocks();
     expect(deadlocksAfter - deadlocksBefore).toBe(0);
     const balanceRows = await dataSource.query('SELECT "warehouse_id","on_hand_quantity" FROM "warehouse_inventories" WHERE "warehouse_id"=ANY($1::uuid[])', [[a, b]]) as Array<{ warehouse_id: string; on_hand_quantity: number }>;
     expect(balanceRows.reduce((sum, row) => sum + row.on_hand_quantity, 0)).toBe(20);
-    const movements = await dataSource.query('SELECT "movement_type","quantity_before","quantity_delta","quantity_after","transfer_id" FROM "inventory_movements" WHERE "transfer_id"=ANY($1::uuid[])', [results.map((row) => row.transferId)]) as Array<{ movement_type: string; quantity_before: number; quantity_delta: number; quantity_after: number; transfer_id: string }>;
+    await assertInventoryLedgerMatchesBalances(fixture.variantId, [a, b]);
+    const transferIds = [results.first.value.transferId, results.second.value.transferId];
+    const movements = await dataSource.query('SELECT "movement_type","quantity_before","quantity_delta","quantity_after","transfer_id" FROM "inventory_movements" WHERE "transfer_id"=ANY($1::uuid[])', [transferIds]) as Array<{ movement_type: string; quantity_before: number; quantity_delta: number; quantity_after: number; transfer_id: string }>;
     expect(movements).toHaveLength(4);
     expect(movements.every((row) => row.quantity_before + row.quantity_delta === row.quantity_after)).toBe(true);
-    for (const transferId of results.map((row) => row.transferId)) {
+    for (const transferId of transferIds) {
       expect(movements.filter((row) => row.transfer_id === transferId).map((row) => row.movement_type).sort())
         .toEqual(['transfer_in', 'transfer_out']);
     }
-    const repeated = await Promise.all([
-      service.transferInventory(fixture.userId, a, { destinationWarehouseId: b, variantId: fixture.variantId, quantity: 2, reason: 'same request', idempotencyKey: 'transfer-same-0001' }),
-      service.transferInventory(fixture.userId, a, { destinationWarehouseId: b, variantId: fixture.variantId, quantity: 2, reason: 'same request', idempotencyKey: 'transfer-same-0001' }),
-    ]);
-    expect(repeated[0].transferId).toBe(repeated[1].transferId);
-    const repeatedLedger = await dataSource.query('SELECT count(*)::int AS count FROM "inventory_movements" WHERE "transfer_id"=$1', [repeated[0].transferId]) as Array<{ count: number }>;
+    const replayKey = `transfer-replay-${randomUUID()}`;
+    const repeated = await runAdvisoryLockRace({
+      lockKey: `inventory-transfer:${replayKey}`,
+      firstOperation: () => service.transferInventory(fixture.userId, a, {
+        destinationWarehouseId: b, variantId: fixture.variantId, quantity: 2, reason: 'same request', idempotencyKey: replayKey,
+      }),
+      secondOperation: () => service.transferInventory(fixture.userId, a, {
+        destinationWarehouseId: b, variantId: fixture.variantId, quantity: 2, reason: 'same request', idempotencyKey: replayKey,
+      }),
+    });
+    expect('value' in repeated.first).toBe(true);
+    expect('value' in repeated.second).toBe(true);
+    if (!('value' in repeated.first) || !('value' in repeated.second)) throw new Error('Expected duplicate transfer request to replay');
+    expect(repeated.first.value.transferId).toBe(repeated.second.value.transferId);
+    const repeatedLedger = await dataSource.query('SELECT count(*)::int AS count FROM "inventory_movements" WHERE "transfer_id"=$1', [repeated.first.value.transferId]) as Array<{ count: number }>;
     expect(repeatedLedger[0].count).toBe(2);
   });
 
@@ -529,14 +1707,18 @@ describe('Cart PostgreSQL integration', () => {
     const foreign = await createCatalogFixture();
     await dataSource.query('UPDATE "product_variants" SET "stock"=17 WHERE "id"=$1', [own.variantId]);
     await dataSource.query('UPDATE "product_variants" SET "stock"=23 WHERE "id"=$1', [foreign.variantId]);
-    const warehouseId = await createWarehouse(own.sellerId);
+    const warehouseId = await createWarehouse(own.sellerId, 'Cutover primary', true);
+    const nonPrimaryWarehouseId = await createWarehouse(own.sellerId, 'Non-primary warehouse');
     const service = new InventoryService(dataSource);
     const preview = await service.previewLegacyStock(own.userId);
+    await expect(service.previewLegacyStock(own.userId, nonPrimaryWarehouseId)).rejects.toBeInstanceOf(ConflictException);
     expect(preview.variants.map((row: { variantId: string }) => row.variantId)).toContain(own.variantId);
     expect(preview.variants.map((row: { variantId: string }) => row.variantId)).not.toContain(foreign.variantId);
     const ownConfirmation = preview.variants
       .filter((row: { variantId: string }) => row.variantId === own.variantId)
       .map((row: { variantId: string; legacyStock: number }) => ({ variantId: row.variantId, legacyStock: Number(row.legacyStock) }));
+    await expect(service.migrateLegacyStock(own.userId, nonPrimaryWarehouseId, ownConfirmation))
+      .rejects.toBeInstanceOf(ConflictException);
     await expect(service.migrateLegacyStock(foreign.userId, warehouseId, [{ variantId: foreign.variantId, legacyStock: 23 }]))
       .rejects.toBeInstanceOf(NotFoundException);
 
@@ -578,6 +1760,12 @@ describe('Cart PostgreSQL integration', () => {
       service.migrateLegacyStock(own.userId, warehouseId, confirmedVariants),
     ]);
     expect(results.every((row) => row.migratedCount === 2)).toBe(true);
+    expect(results.every((row) => row.cutoverCompleted)).toBe(true);
+    const cutover = await dataSource.query(
+      'SELECT "inventory_cutover_completed" FROM "seller_profiles" WHERE "id"=$1',
+      [own.sellerId],
+    ) as Array<{ inventory_cutover_completed: boolean }>;
+    expect(cutover).toEqual([{ inventory_cutover_completed: true }]);
     await expect(service.migrateLegacyStock(own.userId, warehouseId, confirmedVariants))
       .resolves.toMatchObject({ migratedCount: 2, variants: expect.arrayContaining([{ variantId: own.variantId, openingQuantity: 17, replayed: true }]) });
     await expect(service.migrateLegacyStock(own.userId, warehouseId, confirmedVariants.map((variant: { variantId: string; legacyStock: number }) => ({
@@ -609,7 +1797,7 @@ describe('Cart PostgreSQL integration', () => {
     ) as Array<{ count: number }>;
     expect(existingProducts[0].count).toBe(1);
     expect(existingProducts[0].count).toBeLessThan(10);
-    const warehouseId = await createWarehouse(fixture.sellerId);
+    const warehouseId = await createWarehouse(fixture.sellerId, 'Cutover primary', true);
     const inventory = new InventoryService(dataSource);
     const confirmation = [{ variantId: fixture.variantId, legacyStock: 10 }];
     const warehouseLock = dataSource.createQueryRunner();

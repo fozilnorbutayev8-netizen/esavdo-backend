@@ -96,7 +96,7 @@ OrderItem narx/tavsif bo‘yicha joriy Product/Variant’ga bog‘liq bo‘lmayd
 
 - **CheckoutQuote / CheckoutQuoteItem:** buyer, cart fingerprint/version, item list, price/discount snapshot, seller grouping, warehouse allocation, delivery tariff/route snapshot, totals, consent hash, expiration, quote version. Quote order emas va stock’ni band qilmaydi.
 - **CheckoutIdempotencyClaim:** buyer, non-empty key, canonical request hash, `processing/completed` state, preallocated ParentOrder ID reference, timestamps/result version. Claim va ParentOrder bir checkout transaction’da commit qilinadi; failed validation rollback’da ikkalasi ham yozilmaydi.
-- **InventoryReservation / InventoryReservationItem:** ParentOrder/SellerOrder/OrderItem, seller, warehouse, product, variant, `reserved_quantity`, `remaining_quantity`, `consumed_quantity`, `released_quantity`, lifecycle/payment state, deadline va timestamps.
+- **InventoryReservation / InventoryReservationItem:** ParentOrder/SellerOrder/OrderItem, seller, warehouse, product, variant, `reserved_quantity`, `remaining_quantity`, `consumed_quantity`, `released_quantity`, canonical lifecycle status (`payment_pending` kutish holatida), va timestamps. **Mustaqil `expires_at` maydoni saqlanmaydi** — yagona muddat manbai `ParentOrder.payment_expires_at` (**B-01**, *Biznes qarori darajasida hal qilindi; implementatsiya kutilmoqda; `B-01-DR-001` imzosi va DBA ko‘rigi ochiq*).
 - **InventoryReservationEvent:** hold/confirm/release/expire/consume operatsiyalarining append-only auditi. `inventory_movements`dagi on-hand quantity ledger bilan aralashtirilmaydi.
 - **PaymentAttempt:** ParentOrder, provider, amount/currency, provider idempotency key, provider transaction ID, state, timestamps va redacted metadata.
 - **PaymentAllocation:** muvaffaqiyatli ParentOrder payment summasini SellerOrder’lar bo‘yicha ichki taqsimlash.
@@ -190,7 +190,7 @@ Seller ownership DB’da yuqoridagi composite FK’lar bilan majburiy tekshirila
 - Order status, payment, refund, reservation, shipment, return, dispute, payout va ledger entry type’lari CHECK allowlist bilan cheklansin.
 - Barcha quantity > 0; monetary amount ≥ 0; commission rate ≥ 0 va maksimumi `TBD`; currency v1’da `UZS`.
 - Warehouse uchun `is_primary boolean NOT NULL DEFAULT false` va `UNIQUE(seller_id) WHERE is_active=true AND is_primary=true` partial index: faol primary ko‘pi bilan bitta. V1 canonical model shu; SellerProfile’da parallel primary reference yaratilmaydi. Legacy cutover oldidan faol primary borligi service’da majburiy tekshiriladi.
-- `(warehouse_id,variant_id)` balance unique mavjud. Reservation allocation’larda qayta urinishga qarshi idempotency UNIQUE; active reservation qidiruvi uchun `(warehouse_id,variant_id,expires_at)` yoki status/expiry partial index.
+- `(warehouse_id,variant_id)` balance unique mavjud. Reservation allocation’larda qayta urinishga qarshi idempotency UNIQUE; active reservation qidiruvi uchun `(warehouse_id,variant_id,...)` active-set partial index (`remaining_quantity > 0 AND status IN ('payment_pending','confirmed','partially_settled')`). **Reservation’da alohida `expires_at` ustuni yoki expiry partial index’i yaratilmaydi**; expiry nomzodlari `ParentOrder(payment_expires_at, id)` partial index orqali topiladi (**B-01**).
 - `PaymentAttempt(provider,provider_transaction_id)` va `WebhookEvent(provider,provider_event_id)` UNIQUE (provider identity bo‘sh bo‘lmasa). Provider refund ID ham provider scope’da UNIQUE.
 - `PaymentAllocation(payment_attempt_id,seller_order_id)` UNIQUE; `Refund(parent_order_id,idempotency_key)` UNIQUE; har RefundAttempt’ning provider refund ID’si `(provider,provider_refund_id)` UNIQUE; `SellerPayout(seller_profile_id,idempotency_key)` UNIQUE va provider payout reference provider scope’da UNIQUE; `Shipment(provider,tracking_number)` UNIQUE imkon qadar.
 - `ShipmentItem(shipment_id,order_item_id)` UNIQUE; `quantity > 0`. Bitta item bo‘yicha barcha ShipmentItem miqdorlari purchased minus cancelled miqdoridan oshmasligi cross-row CHECK bilan ifodalanmaydi; transaction row lock + reconciliation talab qilinadi.
@@ -200,10 +200,10 @@ Seller ownership DB’da yuqoridagi composite FK’lar bilan majburiy tekshirila
 
 ### 4.3 Indekslar
 
-- ParentOrder: buyer + `created_at DESC`; public number; order status + created; checkout claim unique. CheckoutIdempotencyClaim buyer/key unique va ParentOrder reference index.
+- ParentOrder: buyer + `created_at DESC`; public number; order status + created; checkout claim unique; expiry candidate partial index `(payment_expires_at, id)` (`WHERE payment_status IN ('pending','processing')`). CheckoutIdempotencyClaim buyer/key unique va ParentOrder reference index.
 - SellerOrder: seller + fulfillment status + `created_at DESC`; seller + response deadline (pending holatlar uchun partial); parent id.
 - OrderItem: seller_order id; variant id faqat kerakli tarixiy query’lar uchun.
-- Reservation: active reservation `(warehouse_id,variant_id)` va `(status,expires_at)` partial indexes; parent/seller/order item lookup; idempotency unique.
+- Reservation: active reservation `(warehouse_id,variant_id)` partial index (`remaining_quantity > 0 AND status IN ('payment_pending','confirmed','partially_settled')`); parent/seller/order item lookup; idempotency unique. Reservation’da `(status,expires_at)` partial index yaratilmaydi (**B-01**).
 - Payment: parent + created; provider transaction unique; webhook provider/event unique; pending reconciliation index.
 - Shipment: seller order + status; courier + status; provider + tracking unique; pickup/delivery deadline indexes.
 - Refund/Return/Dispute: parent/seller/status + created/deadline; provider refund ID unique.
@@ -326,15 +326,18 @@ Har ReservationItem quyidagi counter’larni saqlaydi: `reserved_quantity`, `rem
 - `on_hand_quantity` fizik ombordagi, hali dispatch qilinmagan miqdor.
 - Checkout reservation `on_hand_quantity`ni kamaytirmaydi; shu bilan parallel checkout’lar uchun available’ni band qiladi.
 - Negative adjustment/transfer-out faqat ayirilgandan keyin `on_hand >= active_reserved` qolsa ruxsat etiladi. Barcha stock writer’lar balance row lock ostida active `remaining_quantity`ni qayta hisoblaydi.
+- **Aggregate SQL xavfsizligi (M-01 / O-11):** active sum hisoblash yagona `ReservationService`/`Repository`da markazlashtiriladi; `InventoryBalance` qatorlarini takroriy `LEFT JOIN` orqali ko‘paytirib yuborish (fan-out) taqiqlanadi — oldindan agregatsiya (pre-aggregated subquery/CTE) yoki alohida correlated scalar subquery va `COALESCE(..., 0)` qo‘llanadi. `available_quantity < 0` bo‘lsa, integrity xatosi sifatida qayd etiladi va operatsiya rad qilinadi.
 - Receipt/positive adjustment on-hand’ni oshiradi; yangi stock avtomatik hech qaysi orderga ajratilmaydi.
 - Mavjud int32 inventory chegaralari saqlanadi; addition/aggregate hisoblari numeric/BigInt’ga xavfsiz parse qilinib, DB chegarasidan oldin tekshiriladi.
 
 ### 8.2 Reservation state transitions
 
-`payment_pending` (checkout commit’da yaratiladi, `expires_at = DB time + 15 minutes`) →
+`payment_pending` (checkout commit’da yaratiladi; mustaqil `expires_at` saqlanmaydi — yagona to‘lov muddati `ParentOrder.payment_expires_at = DB time + 15 minutes`, **B-01**, *Biznes qarori darajasida hal qilindi; implementatsiya kutilmoqda*) →
 
-- full payment webhook tasdiqlansa: `confirmed`, expiry olib tashlanadi; reservation seller workflow/fulfillment tugaguncha yoki tegishli quantity boshqa terminal yo‘lga o‘tguncha saqlanadi;
-- payment 15 daqiqada to‘liq bo‘lmasa: ParentOrder/tegishli SellerOrder’lar terminal cancel/expired, reservation `expired/released`; hech qanday on-hand decrement bo‘lmaydi;
+> **Status mapping (H-04 / H-01 aniqligi):** Reservation uchun canonical kutish statusi `payment_pending`. U `ParentOrder.payment_status IN ('pending', 'processing')` va `SellerOrder.fulfillment_status = 'awaiting_payment'` holatlariga mos keladi; uchala jadvalning status allowlist’i bir-biridan mustaqil saqlanadi.
+
+- full payment webhook tasdiqlansa: bitta tranzaksiyada tegishli `SellerOrder` va `Reservation` yozuvlari `confirmed` holatiga o‘tadi; reservation seller workflow/fulfillment tugaguncha yoki tegishli quantity boshqa terminal yo‘lga o‘tguncha saqlanadi;
+- payment `ParentOrder.payment_expires_at` muddatida to‘liq bo‘lmasa (`clock_timestamp() >= payment_expires_at`, teng vaqt ham muddati tugagan): ParentOrder/tegishli SellerOrder’lar terminal cancel/expired, to‘lanmagan reservation’lar `expired/released`; hech qanday on-hand decrement bo‘lmaydi;
 - buyer/admin/seller cancellation yoki seller rejection: jo‘natilmagan `remaining_quantity` atomik `released_quantity`ga qo‘shiladi va remaining kamayadi; qisman bo‘lsa `partially_settled`, nol bo‘lsa tegishli terminal state;
 - shipment pickup/dispatch: aynan shipment quantity `q` uchun `remaining -= q`, `consumed += q`; on-hand decrement + `sale_decrement` InventoryMovement + InventoryReservationEvent bitta transaction’da yoziladi. `q <= remaining_quantity` bo‘lmasa conflict;
 - qaytgan tovar seller tomonidan tekshirilib sellable deb qabul qilinsa: `return_restock` movement bilan on-hand qayta oshadi. Return kelguncha reserved yoki on-hand deb qayta sanalmaydi.
@@ -346,7 +349,7 @@ Payment expiry faqat `payment_pending` statusiga tatbiq qilinadi. `confirmed` re
 | Hodisa | Counter delta | Stock/ledger ta’siri |
 |---|---|---|
 | Checkout hold `q` | reserved `+q`, remaining `+q` | on-hand o‘zgarmaydi; hold event yoziladi |
-| Payment confirm | counter o‘zgarmaydi | status confirmed; expiry olib tashlanadi |
+| Payment confirm | counter o‘zgarmaydi | status `confirmed`; Reservation’dan expiry worker orqali alohida `expires_at` tekshiruvi olib tashlangan, `ParentOrder.payment_expires_at` tekshiruvi saqlanadi (tasdiqlangandan keyin 15 daqiqalik deadline ushbu hold’ni bo‘shatmaydi) |
 | Partial cancel/reject `q` | remaining `-q`, released `+q` | on-hand o‘zgarmaydi; release event va refund workflow alohida |
 | Expiry | barcha remaining’ni released’ga ko‘chiradi | on-hand o‘zgarmaydi; expired/release event |
 | Shipment consume `q` | remaining `-q`, consumed `+q` | on-hand `-q`, sale movement va consume event atomik |
@@ -356,27 +359,29 @@ Har satr reservation item row lock va idempotent operation key bilan bitta trans
 
 ### 8.3 InventoryMovement bilan bog‘liqlik
 
-Mavjud `inventory_movements` append-only on-hand change audit’i bo‘lib qoladi: receipt, sale decrement, cancellation/return restore va transfer kabi fizik balans o‘zgarishlari. Reservation hold/confirm/release on-hand’ni o‘zgartirmaydi. `InventoryReservationEvent` alohida append-only journal bo‘lib, operation key, old/new counter snapshot yoki delta, event type, actor/reason, order/reservation/allocation reference, timestamp va correlation ID saqlaydi. Counter update va event INSERT bir transaction’da; event INSERT muvaffaqiyatsiz bo‘lsa counter update ham rollback bo‘ladi. Har fizik consumption/restock `InventoryMovement` idempotency key va old/new balance bilan shu transaction’da yoziladi.
+Mavjud `inventory_movements` append-only on-hand change audit’i bo‘lib qoladi: receipt, sale decrement, cancellation/return restore va transfer kabi fizik balans o‘zgarishlari. **Alohida `WarehouseReceipt` jarayoni (O-10 / M-02):** post-cutover stock kirimi qabul hujjati (`warehouse_receipts`), qatorlari (`warehouse_receipt_items`), miqdorlari va `InventoryMovement` (`receipt` turi) bog‘lanishi bilan bajariladi; `adjustInventory()` inventarizatsiya farqi va qo‘lda tuzatish uchun qoladi (*Biznes qarori darajasida hal qilindi; implementatsiya kutilmoqda*; status mashinasi/API/migration `TBD`). Reservation hold/confirm/release on-hand’ni o‘zgartirmaydi. `InventoryReservationEvent` alohida append-only journal bo‘lib, operation key, old/new counter snapshot yoki delta, event type, actor/reason, order/reservation/allocation reference, timestamp va correlation ID saqlaydi. Counter update va event INSERT bir transaction’da; event INSERT muvaffaqiyatsiz bo‘lsa counter update ham rollback bo‘ladi. Har fizik consumption/restock `InventoryMovement` idempotency key va old/new balance bilan shu transaction’da yoziladi.
 
 ### 8.4 Expiry worker
 
-- Durable job/outbox yoki tanlangan queue orqali `payment_pending AND expires_at <= DB clock` reservation’larni topadi.
-- Worker candidate ID’larni lock’siz topadi; har candidate uchun ParentOrder’dan boshlanadigan §22 tartibida transaction ochadi va reservation item’ni balance lock’dan keyin lock qiladi. Parallel worker bir xil candidate’ni tanlasa ParentOrder lock serializatsiya qiladi; stale item’ni conditional update rad etadi. Reservation row’ni ParentOrder’dan oldin `SKIP LOCKED` bilan lock qilish taqiqlanadi.
-- Order/payment/reservation statuslari lock ostida qayta tekshiriladi; conditional transition faqat hali `payment_pending` va DB clock bo‘yicha expiry bo‘lsa.
+- Durable job/outbox yoki tanlangan queue orqali `ParentOrder` jadvalidan `payment_status IN ('pending','processing') AND payment_expires_at <= clock_timestamp()` shartiga mos nomzodlarni lock’siz topadi (**B-01**, **H-04**). Reservation’da mustaqil `expires_at` ustuni yo‘q.
+- Worker candidate ID’larni lock’siz topadi; har candidate uchun **`ParentOrder → SellerOrder → Balance → Reservation`** tartibida (to‘liq §22.2 global hierarchy ichida) transaction ochadi va reservation item’ni balance lock’dan keyin lock qiladi. Parallel worker bir xil candidate’ni tanlasa ParentOrder lock serializatsiya qiladi; stale item’ni conditional update rad etadi. Reservation row’ni ParentOrder’dan oldin `SKIP LOCKED` bilan lock qilish taqiqlanadi.
+- Order/payment/reservation statuslari lock olinganidan keyin qayta tekshiriladi; deadline tekshiruvi PostgreSQL **`clock_timestamp() >= payment_expires_at`** orqali bajariladi (teng vaqt ham muddati tugagan hisoblanadi). Conditional transition faqat Reservation `payment_pending` va `ParentOrder` hali to‘lanmagan bo‘lsa.
 - Reservation release, Parent/SellerOrder cancel, cart behavior, partial captured amount refund request va outbox event atomik/idempotent bo‘ladi.
-- Worker process crash/retry’da bir xil reservation ikkinchi marta bo‘shatilmaydi; har bir event idempotency key bilan yoziladi.
+- Worker process crash/retry’da bir xil reservation ikkinchi marta bo‘shatilmaydi; har bir event idempotency key bilan yoziladi. Worker lease, retry, backoff, DLQ va alert sozlamalari `TBD` (**D-06**).
 
 ## 9. Legacy stock va primary warehouse cutover
 
 ### 9.1 Primary warehouse invariant
 
-- V1 canonical model: `warehouses.is_primary boolean NOT NULL DEFAULT false`; SellerProfile’da alohida primary warehouse reference bo‘lmaydi.
-- `UNIQUE(seller_id) WHERE is_active=true AND is_primary=true` partial index faol primary’ni ko‘pi bilan bitta qiladi. Har bir cutover qilinayotgan seller’da bittasi bo‘lishi service onboarding/cutover guard’da tekshiriladi.
-- Primary o‘zgartirish oldingi primary’ni inactive qilish yoki yangi primary tanlash bilan transaction’da bajariladi; sellerning boshqa seller warehouse’iga stock ko‘chirilmaydi.
+- **O-04 dizayn qarori qabul qilingan; implementatsiya/migration/test ochiq:** canonical model `warehouses.is_primary BOOLEAN NOT NULL DEFAULT false`; `SellerProfile`da parallel primary reference bo‘lmaydi. Faol primary’lar uchun `UNIQUE(seller_id) WHERE is_active=true AND is_primary=true` partial unique index ishlatiladi. Yangi additive migration’da mavjud Warehouse’lar `false` bo‘lib qoladi; ulardan birortasi avtomatik primary qilinmaydi. Mavjud seller uchun primary tanlash alohida tekshiruv va nazoratli operatsiya bilan bajariladi. Bu matn mustaqil DBA review yoki production konfiguratsiyasi tasdig‘i emas.
+- Primary almashtirish `SellerProfile` lock va bitta transaction ichida bajariladi (**O-04 / H-03**): partial unique index deferrable bo‘lmagani uchun **avval eski primary’da `is_primary=false`, keyin yangi faol omborda `is_primary=true`** belgilanadi. Avtomatik primary almashtirish yo‘q. Eski primary Warehouse’da faol Reservation mavjud bo‘lsa, almashtirish yoki deaktivatsiya **bloklanadi**. Reservation hali implementatsiya qilinmagani uchun bu blok qoidasi saqlanadi, uning integratsion PostgreSQL testi Reservation bosqichida bajariladi.
+- **O-06 dizayn qarori qabul qilingan; implementatsiya/test ochiq:** yangi seller profili yaratilganda bitta Warehouse atomik yaratiladi, `is_primary=true`, `is_active=false`. Uni faollashtirishdan oldin Warehouse ma’lumoti tekshiriladi. Joriy `CreateWarehouseDto` va `Warehouse` modeli talab qiladigan maydonlar `name`, `address`, `latitude`, `longitude`; `ApplySellerProfileDto`da Warehouse ma’lumotlari hozir yo‘q, shu sabab ariza DTO’si ushbu mavjud maydonlarni qabul qiladigan qilib kengaytirilishi kerak. Yangi wrapper/property nomi bu qaror bilan belgilanmaydi. Faollashtirish faqat vakolatli Platform Administrator tomonidan amalga oshiriladi; joriy warehouse admin yo‘li `admin` roli va `warehouses.admin.manage` permission’idan foydalanadi, alohida `platform_admin` role/permission mavjud emas.
 
 ### 9.2 Cutover tartibi
 
-1. Seller’da faol primary warehouse yaratiladi/tanlanadi. Legacy preview seller va primary warehouse bo‘yicha ko‘rsatiladi.
+1. **O-02 dizayn qarori qabul qilingan; implementatsiya/migration/test ochiq:** seller cutover holati `seller_profiles.inventory_cutover_completed BOOLEAN NOT NULL DEFAULT false` ustunida saqlanadi; mavjud sellerlar `false` bilan backfill qilinadi. Seller’da faol primary Warehouse borligi va uning barcha legacy Variantlari to‘liq migratsiya qilinishi tekshiriladi. Faqat shu shartlar bajarilganda flag `true` qilinadi; flag va legacy inventory migration bitta atomik transaction ichida commit qilinadi. Qisman migration cutover’ni yakunlamaydi. Legacy preview seller va primary Warehouse bo‘yicha ko‘rsatiladi.
+2. **Yangi seller (0 ta legacy Variant, H-01):** faol primary Warehouse tasdiqlangach, legacy Variant mavjud bo‘lmasa bo‘sh migratsiya muvaffaqiyatli hisoblanadi va cutover yakunlanishi mumkin.
+3. **Mavjud seller (H-01):** barcha legacy Variantlar tekshirilib, **to‘liq seller-level migratsiya** muvaffaqiyatli tugagandagina cutover amalga oshiriladi; qisman migratsiya cutover holatini yoqmaydi; migratsiya xatosida cutover holati o‘zgarmaydi. Barcha jarayon `SellerProfile` lock va bitta atomik transaction ichida bajariladi.
 2. Preview har variantning `variantId`, `legacyStock` va inventory source’ini ko‘rsatadi; seller aniq snapshot/hash bilan tasdiqlaydi.
 3. Migration transaction seller row’ni `pessimistic_write` lock qiladi; aynan lock olingan seller statusi approved/active/non-archived ekanini tekshiradi.
 4. Keyin primary warehouse, seller products, variantlar va warehouse balance’lar deterministic tartibda lock qilinadi. Lock ostidagi legacy variant to‘plami preview’dagi to‘liq tasdiqlangan to‘plam bilan mos kelishi, har bir joriy `v.stock` tasdiqlangan `legacyStock`ga teng bo‘lishi kerak. Farq, yangi variant, yo‘qolgan variant yoki takrorlangan ID bo‘lsa rollback + conflict; hech qanday opening movement yozilmaydi.
@@ -386,8 +391,10 @@ Mavjud `inventory_movements` append-only on-hand change audit’i bo‘lib qolad
 ### 9.3 Cutover’dan keyingi yangi variantlar
 
 - Checkout hech qachon `ProductVariant.stock` legacy qiymatiga fallback qilmaydi.
-- Seller cutover’dan keyin yaratilgan variant warehouse-managed bo‘ladi (`inventory_source='warehouse'`, legacy stock 0). Stock faqat warehouse receipt/adjustment flow orqali kiritiladi.
-- Cutover hali tugamagan seller uchun yangi product/variant legacy bo‘lishi mumkin, lekin checkout’da sellable emas. Cutover’dan keyin yangi legacy variant yaratishga service guard qo‘yiladi.
+- Seller cutover’dan keyin yaratilgan variant warehouse-managed bo‘ladi (`inventory_source='warehouse'`, legacy stock 0). Stock faqat `WarehouseReceipt` (yoki inventarizatsiya farqi/qo‘lda tuzatish uchun `adjustInventory()`) flow orqali kiritiladi (**O-10 / M-02**).
+- **Cutover’dan keyin `stock > 0` rad etish (O-03, H-02):** `createProduct`/`addVariant` va yangi Variant yaratadigan Revision’larda `stock > 0` yuborish rad etiladi; qiymatni avtomatik `0` ga normalizatsiya qilish taqiqlanadi (`stock=0` yoki maydon yo‘qligi qabul qilinadi). Cutover’dan oldin tayyorlangan (stage qilingan), ammo cutover’dan keyin tasdiqlanadigan Revision’ga tasdiqlash paytidagi cutover qoidalari qo‘llanadi — tuzatilmaguncha tasdiqlanmaydi. Error kodi (`400` vs `409`) `TBD`.
+- **`approveRevision` lock va recheck (L-02, O-12):** `SellerProfile` lock va cutover holatini qayta tekshirish `approveRevision` bosqichida bajariladi (stage bosqichi emas). Cutover hali tugamagan seller uchun yangi product/variant legacy bo‘lishi mumkin, lekin checkout’da sellable emas. Cutover’dan keyin yangi legacy variant yaratishga service guard qo‘yiladi.
+- **Legacy stock endpointlar (O-07):** cutovergacha ishlashi mumkin; cutoverdan keyin `changes.stock !== undefined` rad etiladi (`updateVariantOperations()` stock guard xatosida butun transaction rollback qilinadi; stock bo‘lmagan yangilanishlar o‘tadi).
 - Legacy product/variant list’i nol bo‘lmaguncha seller checkout’ga qo‘shilmaydi yoki tegishli legacy item’lar explicit unavailable bo‘ladi; global checkout qisman davom etishi faqat buyer explicit consent qilganda.
 - Primary warehouse bo‘lmasa legacy migration rad etiladi; stock boshqa warehouse’ga yashirincha yo‘naltirilmaydi.
 
@@ -685,11 +692,11 @@ Har transaction qisqa bo‘lishi kerak. Network call yoki user interaction davom
 
 1. `synchronize:false`; faqat additive TypeORM migrations. Mavjud migrations o‘zgartirilmaydi.
 2. Order tables, constraints, indexes, outbox, reservation va event tables staged migrations’da; dastlab feature flag o‘chiq.
-3. Warehouse primary flag/partial unique index va service validation additive migration bilan. Existing warehouses uchun qaysi birini primary qilish avtomatik taxmin qilinmaydi; seller/admin explicit tanlaydi yoki data migration uchun tasdiqlangan mapping beriladi.
+3. Warehouse `is_primary` flagi/partial unique index va service validation additive migration bilan. Mavjud Warehouse’lar `is_primary=false` bo‘lib qoladi; ulardan hech biri avtomatik primary qilinmaydi. Mavjud seller uchun primary alohida tekshiruv va nazoratli operatsiya bilan tanlanadi. Yangi seller profili bilan bitta `is_primary=true`, `is_active=false` Warehouse avtomatik yaratiladi (**O-06**); `name`, `address`, `latitude`, `longitude` ariza ma’lumotida bo‘ladi va Warehouse tekshirilgach mavjud `admin` + `warehouses.admin.manage` gate orqali Platform Administrator faollashtiradi. Cutover flagi `true` yoki primary qiymati ishlatilgan Warehouse mavjud bo‘lsa, migration `down` state’ni tozalamasdan rollback’ni rad etadi.
 4. Legacy cutover §9 bo‘yicha transaction, seller row lock, primary warehouse, preview confirmation, exact legacy stock compare, opening ledger movement va source flip.
 5. Cutover’dan oldin barcha checkout’lar warehouse-only gate’dan o‘tadi. Legacy variant checkout’da unavailable; legacy count hech qachon inventory availability’ga qo‘shilmaydi.
 6. Cutover’dan keyingi yangi variant warehouse mode’da tug‘iladi va stock receipt warehouse endpoint orqali. Eski `ProductsService` legacy behavior’ini o‘zgartirish implementation change bo‘ladi va alohida tests/migration kerak; ushbu hujjatning o‘zi kodga ta’sir qilmaydi.
-7. Migration rollback data yaratilganidan keyin destructive bo‘lishi mumkin. Production’da schema rollback qilish o‘rniga additive forward-fix; backup/restore rehearsal va DBA approval talab qilinadi.
+7. Migration rollback data yaratilganidan keyin destructive bo‘lishi mumkin. Cutover flagi `true` yoki `is_primary=true` bo‘lgan Warehouse mavjud bo‘lsa, rollback bu qiymatlarni tozalamasligi yoki yo‘qotmasligi, migration `down` esa rollback’ni rad etishi kerak. Production’da schema rollback qilish o‘rniga additive forward-fix; backup/restore rehearsal va DBA review talab qilinadi. Bu dizayn production DBA tasdig‘i olinganini anglatmaydi.
 8. UUID generator extension, migration DB role grants, index locking strategy va storage/backup shartlari production runbook’da tekshiriladi. Live DB holati bu design hujjatda tasdiqlanmagan.
 9. Qo‘llab-quvvatlanadigan PostgreSQL major/minor versiyasi repository/deployment owner tomonidan **TBD** sifatida belgilanadi; versiya taxmin qilinmaydi. TypeORM/driver qo‘llovi, `FOR UPDATE SKIP LOCKED`, partial index, composite FK, CHECK va transactional DDL target versiyadagi CI PostgreSQL’da tekshiriladi.
 10. Har migration `up` uchun schema/data precondition va postcondition test qilinadi. `down` yangi obyektlarni faqat feature flag o‘chiq va bog‘liq data/side effect yo‘qligi isbotlanganda qaytaradi; order/payment/reservation/ledger history bo‘lsa destructive rollback yo‘q, restore yoki forward-fix runbook ishlatiladi. `down` yashirincha truncate/delete qilmaydi.
@@ -791,7 +798,7 @@ Quyidagilar tasdiqlangan talab emas va implementatsiya oldidan qiymat/egasi belg
 10. **Fiscal/legal:** single ParentOrder receipt with seller allocations legal/provider viability, tax fields/rates, late payment after expiry fiscal sequence, correction documents.
 11. **Queue/worker:** durable queue provider and deployment topology; DB outbox is mandatory regardless of queue.
 12. **Address/privacy:** address verification, PII encryption/retention/access policy, buyer address versioning.
-13. **Primary warehouse transition:** explicit mapping for existing sellers with multiple/no active warehouses; admin/seller workflow and cutover schedule. At most one active primary — tasdiqlangan.
+13. **Primary warehouse transition:** existing Warehouse’lardan primary avtomatik tanlanmaydi; mavjud seller uchun primary alohida tekshiruv va nazoratli operatsiya bilan belgilanadi. Faol seller’da ko‘pi bilan bitta active primary bo‘lishi tasdiqlangan. Amaliy workflow, kim bajarishi va cutover schedule hali belgilanmagan; bu O-04 schema/design qarorini qayta ochmaydi.
 14. **Post-checkout quantity edits:** if enabled, additional payment/refund behavior and reservation expiry relationship; v1 default is disabled until decided.
 15. **Product expiration and category return policy:** exact per-category values/overrides and legal exceptions.
 

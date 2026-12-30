@@ -84,4 +84,14 @@ describe('Warehouse and Inventory API (e2e)', () => {
     expect(service.adminListWarehouses).toHaveBeenCalled();
     expect(rolesService.userHasPermissions).toHaveBeenCalledWith('admin-user', ['warehouses.admin.manage']);
   });
+
+  it('allows primary Warehouse selection only through the existing admin manage permission', async () => {
+    const warehouseId = '00000000-0000-4000-8000-000000000017';
+    await request(app.getHttpServer()).patch(`/admin/warehouses/${warehouseId}`)
+      .set('x-test-user', 'seller-user').send({ isPrimary: true }).expect(403);
+    await request(app.getHttpServer()).patch(`/admin/warehouses/${warehouseId}`)
+      .set('x-test-user', 'admin-user').send({ isPrimary: true }).expect(200);
+    expect(service.adminUpdateWarehouse).toHaveBeenCalledWith(warehouseId, { isPrimary: true });
+    expect(rolesService.userHasPermissions).toHaveBeenCalledWith('admin-user', ['warehouses.admin.manage']);
+  });
 });

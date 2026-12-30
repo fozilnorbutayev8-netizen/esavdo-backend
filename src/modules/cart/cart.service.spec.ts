@@ -45,12 +45,48 @@ function setup(options: { stock?: number; productStatus?: string; sellerStatus?:
       const id = carts.get(String(params[0]));
       return id ? [{ id }] : [];
     }
+    if (sql.includes('SELECT variant."id" AS variant_id')) {
+      if (variantMissing) return [];
+      const variantId = String(params[0]);
+      return [{
+        variant_id: variantId,
+        product_id: `product-${variantId}`,
+        seller_id: `seller-${variantId}`,
+        category_id: `category-${variantId}`,
+      }];
+    }
+    if (sql.includes('FROM "seller_profiles"') && sql.includes('FOR UPDATE')) {
+      return [{ id: String(params[0]) }];
+    }
+    if (sql.includes('WITH RECURSIVE category_chain')) {
+      return (params[0] as string[]).map((id) => ({ id }));
+    }
+    if (sql.includes('FROM categories') && sql.includes('ORDER BY id FOR UPDATE')) {
+      return (params[0] as string[]).map((id) => ({
+        id, parent_id: null, is_active: options.categoryActive ?? true,
+      }));
+    }
+    if (sql.includes('FROM "products"') && sql.includes('FOR UPDATE')) {
+      return [{
+        id: String(params[0]),
+        seller_id: `seller-${String(params[0]).replace('product-', '')}`,
+        category_id: `category-${String(params[0]).replace('product-', '')}`,
+      }];
+    }
+    if (sql.includes('FROM "product_variants"') && sql.includes('FOR UPDATE')) {
+      return variantMissing ? [] : [{ id: String(params[0]) }];
+    }
     if (sql.includes('FROM "product_variants" variant')) {
       if (variantMissing) return [];
       return [variantFor(String(params[0]))];
     }
     if (sql.includes('FROM "cart_items"') && sql.includes('FOR UPDATE')) {
       const cartId = String(params[0]);
+      if (params.length === 1) {
+        return [...items.values()]
+          .filter((item) => item.userId === cartId)
+          .map((item) => ({ id: item.id, quantity: item.quantity }));
+      }
       const variantId = String(params[1]);
       const row = [...items.values()].find((item) => item.userId === cartId && item.variantId === variantId);
       return row ? [{ id: row.id, quantity: row.quantity }] : [];
@@ -72,7 +108,10 @@ function setup(options: { stock?: number; productStatus?: string; sellerStatus?:
     }
     if (sql.includes('DELETE FROM "cart_items"')) {
       const cartId = String(params[0]);
-      if (params.length === 1) {
+      if (Array.isArray(params[0])) {
+        const ids = new Set(params[0].map(String));
+        for (const [key, row] of items) if (ids.has(row.id)) items.delete(key);
+      } else if (params.length === 1) {
         for (const [key, row] of items) if (row.userId === cartId) items.delete(key);
       } else {
         items.delete(`${cartId}:${String(params[1])}`);
@@ -119,6 +158,14 @@ function setup(options: { stock?: number; productStatus?: string; sellerStatus?:
     setFailOnResponse(value: boolean) { failOnResponse = value; },
     setVariantMissing(value: boolean) { variantMissing = value; },
   };
+}
+
+function seedCartItem(f: ReturnType<typeof setup>, quantity: number, variantId = VARIANT_A): void {
+  const cartId = `cart-${USER_A}`;
+  f.carts.set(USER_A, cartId);
+  f.items.set(`${cartId}:${variantId}`, {
+    id: 'stored-item', userId: cartId, variantId, quantity,
+  });
 }
 
 describe('CartService', () => {
@@ -180,6 +227,78 @@ describe('CartService', () => {
     const insufficient = setup({ stock: 1 });
     await insufficient.service.addItem(USER_A, VARIANT_A, 1);
     await expect(insufficient.service.updateItem(USER_A, VARIANT_A, 2)).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it.each([
+    [{ productStatus: 'suspended' }, 'suspended Product'],
+    [{ sellerStatus: 'blocked' }, 'unavailable Seller'],
+    [{ categoryActive: false }, 'inactive Category'],
+    [{ archived: true }, 'archived Variant'],
+    [{ stock: 1 }, 'insufficient stock'],
+  ] as const)('rejects increasing an item with $1', async (options) => {
+    const f = setup(options);
+    seedCartItem(f, 1);
+
+    const error = await f.service.updateItem(USER_A, VARIANT_A, 2).catch((reason: unknown) => reason);
+
+    expect(error).toBeInstanceOf(ConflictException);
+    expect((error as ConflictException).getStatus()).toBe(409);
+    expect(f.items.get(`cart-${USER_A}:${VARIANT_A}`)?.quantity).toBe(1);
+  });
+
+  it('allows reducing an unavailable item even when the reduced quantity still exceeds stock', async () => {
+    const f = setup({ stock: 2, productStatus: 'suspended' });
+    seedCartItem(f, 4);
+
+    const response = await f.service.updateItem(USER_A, VARIANT_A, 3);
+
+    expect(response.items[0]).toMatchObject({
+      quantity: 3, available: false, unavailableReason: 'product_unavailable',
+    });
+    expect(f.items.get(`cart-${USER_A}:${VARIANT_A}`)?.quantity).toBe(3);
+  });
+
+  it('allows reducing an item that remains above current stock and reports it unavailable', async () => {
+    const f = setup({ stock: 2 });
+    seedCartItem(f, 4);
+
+    const response = await f.service.updateItem(USER_A, VARIANT_A, 3);
+
+    expect(response.items[0]).toMatchObject({
+      quantity: 3, available: false, unavailableReason: 'insufficient_stock',
+    });
+    expect(f.items.get(`cart-${USER_A}:${VARIANT_A}`)?.quantity).toBe(3);
+  });
+
+  it('allows reducing an available item and keeps it available', async () => {
+    const f = setup({ stock: 10 });
+    seedCartItem(f, 3);
+
+    const response = await f.service.updateItem(USER_A, VARIANT_A, 2);
+
+    expect(response.items[0]).toMatchObject({ quantity: 2, available: true });
+    expect(f.items.get(`cart-${USER_A}:${VARIANT_A}`)?.quantity).toBe(2);
+  });
+
+  it('accepts an unavailable item no-op and returns its current availability', async () => {
+    const f = setup({ archived: true });
+    seedCartItem(f, 2);
+
+    const response = await f.service.updateItem(USER_A, VARIANT_A, 2);
+
+    expect(response.items[0]).toMatchObject({
+      quantity: 2, available: false, unavailableReason: 'variant_unavailable',
+    });
+    expect(f.items.get(`cart-${USER_A}:${VARIANT_A}`)?.quantity).toBe(2);
+  });
+
+  it('allows deleting an unavailable item', async () => {
+    const f = setup({ productStatus: 'suspended' });
+    seedCartItem(f, 2);
+
+    await expect(f.service.removeItem(USER_A, VARIANT_A)).resolves.toBeUndefined();
+
+    expect(f.items.has(`cart-${USER_A}:${VARIANT_A}`)).toBe(false);
   });
 
   it.each([

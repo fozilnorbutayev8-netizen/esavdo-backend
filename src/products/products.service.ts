@@ -75,9 +75,14 @@ export class ProductsService {
         status: ProductStatus.DRAFT,
       }));
       const variantRepository = manager.getRepository(ProductVariant);
+      const variantStock = input.stock ?? 0;
+      const variantInventorySource = seller.inventoryCutoverCompleted ? 'warehouse' : 'legacy';
+      if (seller.inventoryCutoverCompleted && variantStock > 0) {
+        throw new ConflictException('Cutover’dan keyin yangi Variant uchun stock nol bo‘lishi kerak');
+      }
       const variant = await variantRepository.save(variantRepository.create({
         product, name: 'Standart', sku: this.createSku(), priceUzs: input.priceUzs,
-        stock: input.stock ?? 0, inventorySource: 'legacy', sellerWarehouseCode: null, manufacturerBarcode: null,
+        stock: seller.inventoryCutoverCompleted ? 0 : variantStock, inventorySource: variantInventorySource, sellerWarehouseCode: null, manufacturerBarcode: null,
         isDefault: true, isArchived: false,
       }));
       return this.toProductResponse(product, [variant]);
@@ -93,9 +98,14 @@ export class ProductsService {
       });
       if (!seller.hasVariantCapacity(activeCount)) throw new ConflictException('Variant limiti tugagan');
       const repository = manager.getRepository(ProductVariant);
+      const variantStock = input.stock ?? 0;
+      const variantInventorySource = seller.inventoryCutoverCompleted ? 'warehouse' : 'legacy';
+      if (seller.inventoryCutoverCompleted && variantStock > 0) {
+        throw new ConflictException('Cutover’dan keyin yangi Variant uchun stock nol bo‘lishi kerak');
+      }
       const variant = await repository.save(repository.create({
         product, name: input.name.trim(), sku: this.createSku(), priceUzs: input.priceUzs,
-        stock: input.stock ?? 0, inventorySource: 'legacy', sellerWarehouseCode: input.sellerWarehouseCode?.trim() || null,
+        stock: seller.inventoryCutoverCompleted ? 0 : variantStock, inventorySource: variantInventorySource, sellerWarehouseCode: input.sellerWarehouseCode?.trim() || null,
         manufacturerBarcode: input.manufacturerBarcode?.trim() || null,
         isDefault: false, isArchived: false,
       }));
@@ -182,6 +192,9 @@ export class ProductsService {
       if (variant.isArchived) throw new ConflictException('Arxivlangan variantni yangilab bo‘lmaydi');
       if (changes.stock !== undefined && variant.inventorySource === 'warehouse') {
         throw new ConflictException('Ombor inventarizatsiyasiga o‘tgan variant qoldig‘ini ombor API orqali boshqaring');
+      }
+      if (changes.stock !== undefined && seller.inventoryCutoverCompleted && variant.inventorySource === 'legacy') {
+        throw new ConflictException('Cutover’dan keyin legacy variant qoldig‘ini o‘zgartirib bo‘lmaydi');
       }
 
       const updateFields: Partial<Pick<ProductVariant, 'priceUzs' | 'stock' | 'sellerWarehouseCode'>> = {};

@@ -3,7 +3,7 @@ import type { DataSource, EntityManager } from 'typeorm';
 import { describe, expect, it, vi } from 'vitest';
 import { SellerAccountStatus, SellerApprovalStatus } from '../modules/sellers/seller-profile.entity.js';
 import { ProductStatus } from './product.entity.js';
-import { ProductRevisionStatus } from './product-revision.entity.js';
+import { ProductRevisionStatus, type ProductRevisionSnapshot } from './product-revision.entity.js';
 import { ProductRevisionsService } from './product-revisions.service.js';
 
 const product = {
@@ -12,10 +12,10 @@ const product = {
 };
 const variant = {
   id: 'variant-1', name: 'Standart', sku: 'ESV-OLD', priceUzs: 1000,
-  stock: 4, sellerWarehouseCode: null, manufacturerBarcode: null,
+  stock: 4, inventorySource: 'legacy' as const, sellerWarehouseCode: null, manufacturerBarcode: null,
   isDefault: true, isArchived: false,
 };
-const snapshot = {
+const snapshot: ProductRevisionSnapshot = {
   name: 'New name', description: 'Old description', categoryId: 'category-1',
   variants: [variant], attributes: [],
 };
@@ -26,10 +26,21 @@ function fixture(options: {
   failProductApply?: boolean;
   variantLimit?: number;
   variantLimitUnlimited?: boolean;
-  existingVariants?: Array<{ id: string; sku: string; name?: string; priceUzs?: number; stock?: number; isDefault?: boolean; is_archived?: boolean }>;
-  stagedSnapshot?: typeof snapshot;
+  existingVariants?: Array<{
+    id: string;
+    sku: string;
+    name?: string;
+    priceUzs?: number;
+    stock?: number;
+    inventorySource?: 'legacy' | 'warehouse';
+    isDefault?: boolean;
+    is_archived?: boolean;
+  }>;
+  stagedSnapshot?: ProductRevisionSnapshot;
   sellerBlocked?: boolean;
   warehouseStock?: unknown;
+  cutoverCompleted?: boolean;
+  productStatus?: ProductStatus;
 } = {}) {
   let currentRevisionStatus = ProductRevisionStatus.PENDING_REVIEW;
   let currentProductName = 'Old name';
@@ -43,11 +54,23 @@ function fixture(options: {
     archived_at: null,
     variant_limit: options.variantLimit ?? 10,
     variant_limit_unlimited: options.variantLimitUnlimited ?? false,
+    inventory_cutover_completed: options.cutoverCompleted ?? false,
   };
   const query = vi.fn(async (sql: string, parameters?: unknown[]) => {
     calls.push({ sql, parameters });
+    if (sql.startsWith('SELECT category_id FROM products WHERE id=')) {
+      return options.owner === false ? [] : [{ category_id: product.category_id }];
+    }
+    if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: product.category_id }];
+    if (sql.includes('SELECT id, parent_id, is_active FROM categories')) {
+      return [{ id: product.category_id, parent_id: null, is_active: true }];
+    }
     if (sql.includes('FROM seller_profiles WHERE user_id')) return [sellerRow];
+    if (sql.includes('SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE')) return [{ id: sellerRow.id }];
     if (sql.includes('FROM seller_profiles seller')) return [sellerRow];
+    if (sql.includes('FROM products product JOIN product_revisions revision')) {
+      return [{ seller_id: product.seller_id, current_category: product.category_id, snapshot: activeSnapshot }];
+    }
     if (sql.includes('FROM products product JOIN seller_profiles')) return options.owner === false ? [] : [product];
     if (sql.includes('SELECT id, name, sku, price_uzs')) {
       return existingVariants.map((row, index) => ({
@@ -57,6 +80,7 @@ function fixture(options: {
         name: row.name ?? (index === 0 ? 'Standart' : `Variant ${index + 1}`),
         priceUzs: row.priceUzs ?? 1000,
         stock: options.warehouseStock ?? row.stock ?? 4,
+        inventorySource: row.inventorySource ?? 'legacy',
         isDefault: row.isDefault ?? index === 0,
         isArchived: Boolean(row.is_archived),
       }));
@@ -67,12 +91,18 @@ function fixture(options: {
     if (sql.includes('SELECT id, product_id, snapshot, status FROM product_revisions')) {
       return [{ id: 'revision-1', product_id: product.id, snapshot: activeSnapshot, status: currentRevisionStatus }];
     }
-    if (sql.includes('SELECT id, seller_id, name, description, category_id, status FROM products')) return [{ ...product }];
-    if (sql.includes('SELECT id, name, description, category_id, status FROM products')) return [{ ...product }];
+    if (sql.includes('SELECT id,seller_id,category_id FROM products WHERE id=$1')) return [{ id: product.id, seller_id: product.seller_id, category_id: product.category_id }];
+    if (sql.includes('SELECT id, seller_id, name, description, category_id, status FROM products')) {
+      return [{ ...product, status: options.productStatus ?? product.status }];
+    }
+    if (sql.includes('SELECT id, name, description, category_id, status FROM products')) {
+      return [{ ...product, status: options.productStatus ?? product.status }];
+    }
     if (sql.includes('FROM product_variants WHERE product_id')) {
       return existingVariants.map((row) => ({
         price_uzs: row.priceUzs ?? 1000,
         stock: options.warehouseStock ?? row.stock ?? 4,
+        inventorySource: row.inventorySource ?? 'legacy',
         seller_warehouse_code: null,
         ...row,
       }));
@@ -155,8 +185,23 @@ describe('ProductRevisionsService', () => {
     const f = fixture();
     const result = await f.service.create('seller-user-1', product.id, { name: 'New name' });
     expect(result).toMatchObject({ status: ProductRevisionStatus.PENDING_REVIEW, snapshot: expect.objectContaining({ name: 'New name', variants: [variant], attributes: [] }) });
+    expect(result.snapshot.variants[0]?.inventorySource).toBe('legacy');
     expect(f.revisionRepository.save).toHaveBeenCalledOnce();
     expect(f.calls.some(({ sql }) => sql.startsWith('UPDATE products SET name'))).toBe(false);
+  });
+
+  it('stages new revision variants with the seller cutover inventory source', async () => {
+    const createInput = {
+      variants: [
+        { id: variant.id, name: variant.name, isDefault: true, isArchived: false },
+        { name: 'Blue', priceUzs: 1200, stock: 0, isDefault: false, isArchived: false },
+      ],
+    };
+    const legacy = await fixture().service.create('seller-user-1', product.id, createInput);
+    expect(legacy.snapshot.variants[1]).toMatchObject({ inventorySource: 'legacy', stock: 0 });
+
+    const cutover = await fixture({ cutoverCompleted: true }).service.create('seller-user-1', product.id, createInput);
+    expect(cutover.snapshot.variants[1]).toMatchObject({ inventorySource: 'warehouse', stock: 0 });
   });
 
   it('requires ownership and prevents a second pending revision for the product', async () => {
@@ -191,13 +236,119 @@ describe('ProductRevisionsService', () => {
     expect(f.revisionStatus).toBe(ProductRevisionStatus.APPROVED);
   });
 
+  it('applies a pre-cutover staged new variant as warehouse-managed after cutover', async () => {
+    const f = fixture({
+      cutoverCompleted: true,
+      stagedSnapshot: {
+        ...snapshot,
+        variants: [
+          variant,
+          {
+            id: null,
+            name: 'Blue',
+            sku: 'ESV-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            priceUzs: 1200,
+            stock: 0,
+            inventorySource: 'legacy',
+            sellerWarehouseCode: null,
+            manufacturerBarcode: null,
+            isDefault: false,
+            isArchived: false,
+          },
+        ],
+      },
+    });
+
+    await expect(f.service.approveRevision('revision-1', 'admin-1')).resolves.toMatchObject({
+      status: ProductRevisionStatus.APPROVED,
+    });
+    const insert = f.calls.find(({ sql }) => sql.includes('INSERT INTO product_variants'));
+    expect(insert?.parameters).toEqual([
+      product.id, 'Blue', 'ESV-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 1200, 0,
+      'warehouse', null, null, false, false,
+    ]);
+    expect(f.revisionStatus).toBe(ProductRevisionStatus.APPROVED);
+  });
+
+  it('rejects post-cutover approval of a new variant with nonzero legacy stock atomically', async () => {
+    const f = fixture({
+      cutoverCompleted: true,
+      stagedSnapshot: {
+        ...snapshot,
+        name: 'Must not apply',
+        variants: [
+          variant,
+          {
+            id: null,
+            name: 'Blue',
+            sku: 'ESV-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            priceUzs: 1200,
+            stock: 3,
+            inventorySource: 'legacy',
+            sellerWarehouseCode: null,
+            manufacturerBarcode: null,
+            isDefault: false,
+            isArchived: false,
+          },
+        ],
+      },
+    });
+
+    await expect(f.service.approveRevision('revision-1', 'admin-1')).rejects.toBeInstanceOf(ConflictException);
+    expect(f.calls.some(({ sql }) => sql.startsWith('UPDATE products SET name'))).toBe(false);
+    expect(f.calls.some(({ sql }) => sql.includes('INSERT INTO product_variants'))).toBe(false);
+    expect(f.currentProductName).toBe('Old name');
+    expect(f.revisionStatus).toBe(ProductRevisionStatus.PENDING_REVIEW);
+  });
+
+  it('rejects ambiguous legacy snapshots with a new variant but accepts existing-only snapshots', async () => {
+    const legacyExistingVariant: ProductRevisionSnapshot['variants'][number] = { ...variant };
+    delete legacyExistingVariant.inventorySource;
+    const existingOnly = fixture({
+      cutoverCompleted: true,
+      stagedSnapshot: { ...snapshot, variants: [legacyExistingVariant] },
+    });
+    await expect(existingOnly.service.approveRevision('revision-1', 'admin-1')).resolves.toMatchObject({
+      status: ProductRevisionStatus.APPROVED,
+    });
+    expect(existingOnly.calls.some(({ sql }) => sql.includes('INSERT INTO product_variants'))).toBe(false);
+
+    const ambiguous = fixture({
+      cutoverCompleted: true,
+      stagedSnapshot: {
+        ...snapshot,
+        variants: [
+          variant,
+          {
+            id: null,
+            name: 'Blue',
+            sku: 'ESV-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            priceUzs: 1200,
+            stock: 0,
+            sellerWarehouseCode: null,
+            manufacturerBarcode: null,
+            isDefault: false,
+            isArchived: false,
+          },
+        ],
+      },
+    });
+    await expect(ambiguous.service.approveRevision('revision-1', 'admin-1')).rejects.toThrow(
+      'Eski Revision snapshotida yangi Variant inventorySource qiymati yo‘q; qayta yuboring',
+    );
+    expect(ambiguous.revisionStatus).toBe(ProductRevisionStatus.PENDING_REVIEW);
+    expect(ambiguous.calls.some(({ sql }) => sql.startsWith('UPDATE products SET name'))).toBe(false);
+  });
+
   it('preserves live price, stock, and warehouse code when staging and approving existing variant revisions', async () => {
     const f = fixture({
+      cutoverCompleted: true,
       existingVariants: [{
         id: variant.id,
         sku: variant.sku,
         priceUzs: 55000,
         stock: 9,
+        inventorySource: 'warehouse',
         is_archived: false,
       }],
     });
@@ -218,6 +369,7 @@ describe('ProductRevisionsService', () => {
         name: 'Renamed Standart',
         priceUzs: 55000,
         stock: 9,
+        inventorySource: 'warehouse',
         sellerWarehouseCode: null,
       })],
     });
@@ -228,13 +380,24 @@ describe('ProductRevisionsService', () => {
         sku: variant.sku,
         priceUzs: 55000,
         stock: 9,
+        inventorySource: 'warehouse',
         is_archived: false,
       }],
+      cutoverCompleted: true,
     }).service.create('seller-user-1', product.id, {
       variants: [{ id: variant.id, name: 'Renamed without price', isDefault: true, isArchived: false }],
     })).resolves.toMatchObject({ status: ProductRevisionStatus.PENDING_REVIEW });
 
     const g = fixture({
+      cutoverCompleted: true,
+      existingVariants: [{
+        id: variant.id,
+        sku: variant.sku,
+        priceUzs: 55000,
+        stock: 9,
+        inventorySource: 'warehouse',
+        is_archived: false,
+      }],
       stagedSnapshot: {
         name: 'New name',
         description: null,
@@ -253,6 +416,7 @@ describe('ProductRevisionsService', () => {
     const variantUpdate = g.calls.find(({ sql }) => sql.startsWith('UPDATE product_variants SET name='));
     expect(variantUpdate?.sql).not.toContain('price_uzs');
     expect(variantUpdate?.sql).not.toContain('stock');
+    expect(variantUpdate?.sql).not.toContain('inventory_source');
     expect(variantUpdate?.sql).not.toContain('seller_warehouse_code');
   });
 
@@ -286,7 +450,7 @@ describe('ProductRevisionsService', () => {
   });
 
   it('rechecks required values before first product approval and requires product rejection reason', async () => {
-    const f = fixture();
+    const f = fixture({ productStatus: ProductStatus.PENDING_REVIEW });
     await f.service.approveProduct(product.id, 'admin-1');
     expect(f.attributeValues.validateRequired).toHaveBeenCalled();
     await expect(f.service.rejectProduct(product.id, 'admin-1', '')).rejects.toBeInstanceOf(BadRequestException);
@@ -419,6 +583,7 @@ describe('ProductRevisionsService', () => {
             sku: 'ESV-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
             priceUzs: 1200,
             stock: 2,
+            inventorySource: 'legacy',
             sellerWarehouseCode: null,
             manufacturerBarcode: null,
             isDefault: false,

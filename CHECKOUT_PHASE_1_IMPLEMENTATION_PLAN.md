@@ -289,7 +289,7 @@ No trigger may lock a referenced ParentOrder/SellerOrder/Product/etc. to “vali
 
 ### Preconditions
 
-1. Pin the supported PostgreSQL version and verify TypeORM/driver support for deferred FK, composite FK, partial index, named CHECKs, and transaction semantics. Version is currently TBD.
+1. Pin the supported PostgreSQL version and verify TypeORM/driver support for deferred FK, composite FK, partial index, named CHECKs, and transaction semantics. Production major/minor remains TBD and unverified; repository evidence identifies PostgreSQL 17 only as the isolated Cart integration-test target, not as the production version.
 2. Inspect actual deployed schema/migration history and verify UUID extension availability (`uuid_generate_v4()` is used by existing migrations); do not connect to production as part of this plan.
 3. Confirm physical target columns/unique keys, actor-retention behavior, idempotency key length/hash algorithm, public number generation, and migration lock/timeout window.
 4. Preserve `synchronize: false`, migration-only DDL, compiled `.js` migration discovery, and `migrationsTransactionMode: 'all'`. Do not edit existing production migrations or introduce startup auto-migration.

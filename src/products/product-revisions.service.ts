@@ -19,6 +19,7 @@ type SellerRow = {
   archived_at: Date | null;
   variant_limit: number;
   variant_limit_unlimited: boolean;
+  inventory_cutover_completed: boolean;
 };
 type VariantRow = ProductRevisionSnapshot['variants'][number];
 type AttributeRow = { attribute_definition_id: string; type: string; text_value: string | null; number_value: string | null; boolean_value: boolean | null; option_id: string | null };
@@ -130,7 +131,10 @@ export class ProductRevisionsService {
          WHERE product.id=$1 AND revision.id=$2`, [productId, revisionId],
       ) as Array<{ seller_id: string; current_category: string; snapshot: ProductRevisionSnapshot }>;
       if (!hint[0]) throw new NotFoundException('Revision topilmadi');
-      await manager.query('SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE', [hint[0].seller_id]);
+      const lockedSeller = await manager.query(
+        'SELECT id FROM seller_profiles WHERE id=$1 FOR UPDATE', [hint[0].seller_id],
+      ) as Array<{ id: string }>;
+      if (!lockedSeller[0]) throw new NotFoundException('Seller profili topilmadi');
       await lockCategoryAncestors(manager, [hint[0].current_category, hint[0].snapshot.categoryId]);
       await this.lockProduct(manager, productId);
       const revision = await this.getPendingRevision(manager, revisionId, productId);
@@ -222,7 +226,8 @@ export class ProductRevisionsService {
         CASE WHEN product_variants.inventory_source='warehouse' THEN
           COALESCE((SELECT SUM(wi.on_hand_quantity::numeric) FROM warehouse_inventories wi JOIN warehouses w ON w.id=wi.warehouse_id AND w.is_active=true WHERE wi.variant_id=product_variants.id),0)
           ELSE stock END AS stock,
-        seller_warehouse_code AS "sellerWarehouseCode", manufacturer_barcode AS "manufacturerBarcode",
+        inventory_source AS "inventorySource", seller_warehouse_code AS "sellerWarehouseCode",
+        manufacturer_barcode AS "manufacturerBarcode",
         is_default AS "isDefault", is_archived AS "isArchived"
        FROM product_variants WHERE product_id = $1 ORDER BY is_default DESC, created_at, id`, [product.id],
     ) as Array<Omit<VariantRow, 'stock'> & { stock: unknown }>;
@@ -256,7 +261,7 @@ export class ProductRevisionsService {
     allowStagedSku = false,
   ): Promise<ProductRevisionSnapshot['variants']> {
     const currentRows = await manager.query(
-      `SELECT id, sku, is_archived, price_uzs,
+      `SELECT id, sku, is_archived, price_uzs, inventory_source AS "inventorySource",
         CASE WHEN product_variants.inventory_source='warehouse' THEN
           COALESCE((SELECT SUM(wi.on_hand_quantity::numeric) FROM warehouse_inventories wi JOIN warehouses w ON w.id=wi.warehouse_id AND w.is_active=true WHERE wi.variant_id=product_variants.id),0)
           ELSE stock END AS stock,
@@ -268,6 +273,7 @@ export class ProductRevisionsService {
       is_archived?: boolean;
       price_uzs?: number;
       stock?: unknown;
+      inventorySource?: 'legacy' | 'warehouse';
       seller_warehouse_code?: string | null;
     }>;
     const current = new Map(
@@ -278,6 +284,7 @@ export class ProductRevisionsService {
           isArchived: Boolean(row.is_archived),
           priceUzs: row.price_uzs,
           stock: row.stock === undefined ? undefined : this.parseSafeWarehouseStock(row.stock),
+          inventorySource: row.inventorySource,
           sellerWarehouseCode: row.seller_warehouse_code,
         },
       ]),
@@ -294,6 +301,7 @@ export class ProductRevisionsService {
       let sku: string;
       let priceUzs: number;
       let stock: number;
+      let inventorySource: 'legacy' | 'warehouse';
       let sellerWarehouseCode: string | null;
       if (input.id) {
         const existingVariant = current.get(input.id);
@@ -308,6 +316,10 @@ export class ProductRevisionsService {
         stock = !allowStagedSku && existingVariant.stock !== undefined
           ? existingVariant.stock
           : (input.stock ?? 0);
+        if (existingVariant.inventorySource !== 'legacy' && existingVariant.inventorySource !== 'warehouse') {
+          throw new InternalServerErrorException('Variant inventory source qiymati yaroqsiz');
+        }
+        inventorySource = existingVariant.inventorySource;
         sellerWarehouseCode = !allowStagedSku && existingVariant.sellerWarehouseCode !== undefined
           ? existingVariant.sellerWarehouseCode
           : (input.sellerWarehouseCode?.trim() || null);
@@ -323,11 +335,29 @@ export class ProductRevisionsService {
         }
         priceUzs = input.priceUzs;
         stock = input.stock ?? 0;
+        if (allowStagedSku) {
+          const snapshotInventorySource = 'inventorySource' in input ? input.inventorySource : undefined;
+          if (snapshotInventorySource !== 'legacy' && snapshotInventorySource !== 'warehouse') {
+            throw new ConflictException(
+              'Eski Revision snapshotida yangi Variant inventorySource qiymati yo‘q; qayta yuboring',
+            );
+          }
+          if (seller.inventoryCutoverCompleted) {
+            if (stock > 0) {
+              throw new ConflictException('Cutover’dan keyin yangi Variant uchun stock nol bo‘lishi kerak');
+            }
+            inventorySource = 'warehouse';
+          } else {
+            inventorySource = snapshotInventorySource;
+          }
+        } else {
+          inventorySource = seller.inventoryCutoverCompleted ? 'warehouse' : 'legacy';
+        }
         sellerWarehouseCode = input.sellerWarehouseCode?.trim() || null;
       }
       return {
         id: input.id ?? null, name: input.name.trim(), sku, priceUzs,
-        stock, sellerWarehouseCode,
+        stock, inventorySource, sellerWarehouseCode,
         manufacturerBarcode: input.manufacturerBarcode?.trim() || null,
         isDefault: input.isDefault, isArchived: input.isArchived,
       };
@@ -399,9 +429,9 @@ export class ProductRevisionsService {
       } else {
         await manager.query(
           `INSERT INTO product_variants
-           (product_id,name,sku,price_uzs,stock,seller_warehouse_code,manufacturer_barcode,is_default,is_archived)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-          [productId, variant.name, variant.sku, variant.priceUzs, variant.stock,
+           (product_id,name,sku,price_uzs,stock,inventory_source,seller_warehouse_code,manufacturer_barcode,is_default,is_archived)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [productId, variant.name, variant.sku, variant.priceUzs, variant.stock, variant.inventorySource,
             variant.sellerWarehouseCode, variant.manufacturerBarcode, variant.isDefault, variant.isArchived],
         );
       }
@@ -428,7 +458,8 @@ export class ProductRevisionsService {
 
   private async getWritableSeller(manager: EntityManager, userId: string): Promise<SellerProfile> {
     const rows = await manager.query(
-      `SELECT id, approval_status, seller_status, archived_at, variant_limit, variant_limit_unlimited
+      `SELECT id, approval_status, seller_status, archived_at, variant_limit,
+        variant_limit_unlimited, inventory_cutover_completed
        FROM seller_profiles WHERE user_id = $1 FOR UPDATE`,
       [userId],
     ) as SellerRow[];
@@ -443,7 +474,7 @@ export class ProductRevisionsService {
   private async getSellerByProduct(manager: EntityManager, product: ProductRow): Promise<SellerProfile> {
     const rows = await manager.query(
       `SELECT seller.id, seller.approval_status, seller.seller_status, seller.archived_at,
-        seller.variant_limit, seller.variant_limit_unlimited
+        seller.variant_limit, seller.variant_limit_unlimited, seller.inventory_cutover_completed
        FROM seller_profiles seller
        WHERE seller.id = $1`,
       [product.seller_id],
@@ -460,6 +491,7 @@ export class ProductRevisionsService {
       archivedAt: row.archived_at,
       variantLimit: row.variant_limit,
       variantLimitUnlimited: row.variant_limit_unlimited,
+      inventoryCutoverCompleted: row.inventory_cutover_completed,
     });
   }
 

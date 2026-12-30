@@ -6,6 +6,35 @@ const warehouseA = '123e4567-e89b-42d3-a456-426614174000';
 const warehouseB = '123e4567-e89b-42d3-a456-426614174001';
 const variantId = '123e4567-e89b-42d3-a456-426614174002';
 const productId = '123e4567-e89b-42d3-a456-426614174003';
+const categoryId = '123e4567-e89b-42d3-a456-426614174004';
+
+type MockVariant = {
+  id: string;
+  product_id: string;
+  stock: number;
+  inventory_source: 'legacy' | 'warehouse';
+};
+
+function mockVariantLockQueries(
+  sql: string,
+  variant: MockVariant,
+  sellerId = 'seller-1',
+): unknown[] | undefined {
+  if (sql.includes('FROM products p JOIN product_variants v')) {
+    return [{ product_id: variant.product_id, category_id: categoryId, seller_id: sellerId }];
+  }
+  if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: categoryId }];
+  if (sql.includes('FROM categories') && sql.includes('ORDER BY id FOR UPDATE')) {
+    return [{ id: categoryId, parent_id: null, is_active: true }];
+  }
+  if (sql.includes('SELECT id,category_id,seller_id FROM products WHERE id=$1 FOR UPDATE')) {
+    return [{ id: variant.product_id, category_id: categoryId, seller_id: sellerId }];
+  }
+  if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants" WHERE "id"=$1 FOR UPDATE')) {
+    return [{ ...variant }];
+  }
+  return undefined;
+}
 
 describe('InventoryService', () => {
   it('calculates Haversine distance and returns zero for identical coordinates', () => {
@@ -75,12 +104,18 @@ describe('InventoryService', () => {
   });
 
   it('moves a seller-confirmed legacy balance once and replays the same confirmation without adding stock again', async () => {
-    const variant = { id: variantId, product_id: productId, stock: 7, inventory_source: 'legacy', seller_id: 'seller-1' };
+    const variant: MockVariant & { seller_id: string } = {
+      id: variantId, product_id: productId, stock: 7, inventory_source: 'legacy', seller_id: 'seller-1',
+    };
     let opening: { warehouse_id: string; variant_id: string; quantity_delta: number; quantity_before: number; quantity_after: number; movement_type: string; source_reference: string; idempotency_key: string } | undefined;
     let onHand = 0;
-    const warehouse = { id: warehouseA, seller_id: 'seller-1', name: 'Main', address: 'Address', latitude: '41', longitude: '69', is_active: true, priority: 100, created_at: new Date(), updated_at: new Date() };
+    const warehouse = { id: warehouseA, seller_id: 'seller-1', name: 'Main', address: 'Address', latitude: '41', longitude: '69', is_active: true, is_primary: true, priority: 100, created_at: new Date(), updated_at: new Date() };
     const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('SELECT id FROM seller_profiles WHERE user_id=$1 FOR UPDATE')) return [{ id: 'seller-1' }];
       if (sql.includes('FROM "warehouses" w')) return [warehouse];
+      if (sql.includes('SELECT DISTINCT p.category_id')) return [{ category_id: categoryId }];
+      const variantLockRows = mockVariantLockQueries(sql, variant);
+      if (variantLockRows) return variantLockRows;
       if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
       if (sql.includes('SELECT v."id", v."product_id", v."stock", v."inventory_source"')) return [{ id: variant.id, product_id: variant.product_id, stock: variant.stock, inventory_source: variant.inventory_source }];
       if (sql.includes('SELECT "warehouse_id","variant_id","quantity_delta"')) return opening ? [opening] : [];
@@ -100,7 +135,7 @@ describe('InventoryService', () => {
     });
     const manager = {
       query,
-      getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue({ id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
+      getRepository: vi.fn(() => ({ findOneBy: vi.fn().mockResolvedValue({ id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
     };
     const dataSource = { manager, transaction: vi.fn(async (callback: (value: typeof manager) => unknown) => callback(manager)) };
     const service = new InventoryService(dataSource as never);
@@ -128,11 +163,12 @@ describe('InventoryService', () => {
       id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null,
     };
     const lockedSeller = { ...initiallyActiveSeller, ...changedFields };
-    const findOne = vi.fn()
-      .mockResolvedValueOnce(initiallyActiveSeller)
-      .mockResolvedValueOnce(lockedSeller);
-    const repository = { findOne };
-    const query = vi.fn();
+    const findOneBy = vi.fn().mockResolvedValue(lockedSeller);
+    const repository = { findOneBy };
+    const query = vi.fn(async (sql: string, _params: unknown[] = []) => {
+      if (sql.includes('SELECT id FROM seller_profiles WHERE user_id=$1 FOR UPDATE')) return [{ id: 'seller-1' }];
+      return [];
+    });
     const manager = { query, getRepository: vi.fn(() => repository) };
     const service = new InventoryService({
       transaction: vi.fn(async (callback: (value: typeof manager) => unknown) => callback(manager)),
@@ -141,12 +177,18 @@ describe('InventoryService', () => {
     await expect(service.migrateLegacyStock('seller-user-1', warehouseA, [{ variantId, legacyStock: 7 }]))
       .rejects.toThrow(ForbiddenException);
 
-    expect(findOne).toHaveBeenCalledTimes(2);
-    expect(findOne).toHaveBeenNthCalledWith(2, {
-      where: { id: 'seller-1' },
-      lock: { mode: 'pessimistic_write' },
-    });
-    expect(query).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenNthCalledWith(
+      1,
+      'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+      [`legacy-opening:${variantId}`],
+    );
+    expect(query).toHaveBeenNthCalledWith(
+      2,
+      'SELECT id FROM seller_profiles WHERE user_id=$1 FOR UPDATE',
+      ['seller-user-1'],
+    );
+    expect(findOneBy).toHaveBeenCalledExactlyOnceWith({ id: 'seller-1' });
     expect(query.mock.calls.some(([sql]) => sql.includes('FROM "warehouses" w'))).toBe(false);
     expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO "inventory_movements"'))).toBe(false);
     expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE "product_variants"'))).toBe(false);
@@ -154,13 +196,13 @@ describe('InventoryService', () => {
 
   it('uses one transaction and paired ledger entries for a warehouse transfer', async () => {
     const warehouseRows = new Map([
-      [warehouseA, { id: warehouseA, seller_id: 'seller-1', name: 'A', address: 'A', latitude: '41', longitude: '69', is_active: true, priority: 1, created_at: new Date(), updated_at: new Date() }],
-      [warehouseB, { id: warehouseB, seller_id: 'seller-1', name: 'B', address: 'B', latitude: '42', longitude: '70', is_active: true, priority: 2, created_at: new Date(), updated_at: new Date() }],
+      [warehouseA, { id: warehouseA, seller_id: 'seller-1', name: 'A', address: 'A', latitude: '41', longitude: '69', is_active: true, is_primary: false, priority: 1, created_at: new Date(), updated_at: new Date() }],
+      [warehouseB, { id: warehouseB, seller_id: 'seller-1', name: 'B', address: 'B', latitude: '42', longitude: '70', is_active: true, is_primary: false, priority: 2, created_at: new Date(), updated_at: new Date() }],
     ]);
     const query = vi.fn(async (sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM "warehouses" w')) return [warehouseRows.get(String(params[0]))].filter(Boolean);
-      if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: 'p' }];
-      if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 0, inventory_source: 'warehouse' }];
+      const variantLockRows = mockVariantLockQueries(sql, { id: variantId, product_id: productId, stock: 0, inventory_source: 'warehouse' });
+      if (variantLockRows) return variantLockRows;
       if (sql.includes('SELECT "id","warehouse_id","on_hand_quantity"')) return [
         { id: 'balance-a', warehouse_id: warehouseA, on_hand_quantity: 8 },
         { id: 'balance-b', warehouse_id: warehouseB, on_hand_quantity: 2 },
@@ -170,7 +212,7 @@ describe('InventoryService', () => {
     });
     const manager = {
       query,
-      getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue({ userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
+      getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue({ id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
     };
     const transaction = vi.fn(async (callback: (value: typeof manager) => unknown) => callback(manager));
     const service = new InventoryService({ manager, query, transaction } as never);
@@ -180,6 +222,8 @@ describe('InventoryService', () => {
     })).resolves.toMatchObject({ sourceWarehouseId: warehouseA, destinationWarehouseId: warehouseB, quantity: 3 });
     expect(transaction).toHaveBeenCalledOnce();
     expect(query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO "inventory_movements"'))).toHaveLength(2);
+    expect(query.mock.calls.filter(([sql]) => sql.includes('FROM "warehouses" w') && sql.includes('FOR UPDATE OF w')).map(([, params]) => params?.[0]))
+      .toEqual([warehouseA, warehouseB].sort());
     expect(query.mock.calls.some(([sql]) => sql.includes('ORDER BY "warehouse_id" FOR UPDATE'))).toBe(true);
   });
 
@@ -227,9 +271,9 @@ describe('InventoryService', () => {
     let insertAttempts = 0;
     let ledgerRowsCreated = 0;
     const managerQuery = vi.fn(async (sql: string) => {
-      if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true }];
-      if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
-      if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' }];
+      if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true, is_primary: true }];
+      const variantLockRows = mockVariantLockQueries(sql, { id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' });
+      if (variantLockRows) return variantLockRows;
       if (sql.includes('SELECT "id","on_hand_quantity" FROM "warehouse_inventories"')) return [{ id: 'balance-1', on_hand_quantity: 5 }];
       if (sql.includes('INSERT INTO "inventory_movements"')) {
         insertAttempts++;
@@ -273,10 +317,10 @@ describe('InventoryService', () => {
     const managerQuery = vi.fn(async (sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM "warehouses" w')) {
         const id = String(params[0]);
-        return [{ id, seller_id: 'seller-1', name: id, address: id, latitude: '41', longitude: '69', is_active: true, priority: 1, created_at: new Date(), updated_at: new Date() }];
+        return [{ id, seller_id: 'seller-1', name: id, address: id, latitude: '41', longitude: '69', is_active: true, is_primary: false, priority: 1, created_at: new Date(), updated_at: new Date() }];
       }
-      if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
-      if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 0, inventory_source: 'warehouse' }];
+      const variantLockRows = mockVariantLockQueries(sql, { id: variantId, product_id: productId, stock: 0, inventory_source: 'warehouse' });
+      if (variantLockRows) return variantLockRows;
       if (sql.includes('SELECT 1 FROM "inventory_movements"')) return [{ found: 1 }];
       if (sql.includes('SELECT "transfer_id","source_reference"')) return [
         { transfer_id: transferId, source_reference: sourceReference, warehouse_id: warehouseA, variant_id: variantId, movement_type: 'transfer_out', quantity_delta: -2 },
@@ -306,10 +350,10 @@ describe('InventoryService', () => {
   });
 
   it('applies manual stock changes with a required reason and ledger row in one transaction', async () => {
-    const query = vi.fn(async (sql: string) => {
-      if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', name: 'Main', address: 'Address', latitude: '41', longitude: '69', is_active: true, priority: 100, created_at: new Date(), updated_at: new Date() }];
-      if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
-      if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' }];
+    const query = vi.fn(async (sql: string, _params: unknown[] = []) => {
+      if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', name: 'Main', address: 'Address', latitude: '41', longitude: '69', is_active: true, is_primary: true, priority: 100, created_at: new Date(), updated_at: new Date() }];
+      const variantLockRows = mockVariantLockQueries(sql, { id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' });
+      if (variantLockRows) return variantLockRows;
       if (sql.includes('SELECT "id","on_hand_quantity" FROM "warehouse_inventories"')) return [{ id: 'balance-1', on_hand_quantity: 5 }];
       if (sql.includes('INSERT INTO "inventory_movements"')) return [{ id: 'movement-1' }];
       return [];
@@ -327,13 +371,35 @@ describe('InventoryService', () => {
     expect(query).toHaveBeenCalledWith(expect.stringContaining('UPDATE "warehouse_inventories"'), [8, 'balance-1']);
     expect(query.mock.calls.find(([sql]) => sql.includes('INSERT INTO "inventory_movements"'))?.[1]).toContain('manual_adjustment_in');
     expect(query.mock.calls.find(([sql]) => sql.includes('INSERT INTO "inventory_movements"'))?.[1]).toContain('received stock');
+
+    const statements = query.mock.calls.map(([sql]) => String(sql));
+    const categoryDiscoveries = statements
+      .map((sql, index) => sql.includes('WITH RECURSIVE category_chain') ? index : -1)
+      .filter((index) => index >= 0);
+    const lockOrder = [
+      query.mock.calls.findIndex(([sql, params]) =>
+        String(sql).includes('pg_advisory_xact_lock') && params?.[0] === 'adjust:adjust-0001'),
+      statements.findIndex((sql) => sql.includes('FROM "warehouses" w') && sql.includes('FOR UPDATE OF w')),
+      statements.findIndex((sql) => sql.includes('FROM products p JOIN product_variants v')),
+      categoryDiscoveries[0] ?? -1,
+      statements.findIndex((sql) => sql.includes('FROM categories') && sql.includes('ORDER BY id FOR UPDATE')),
+      categoryDiscoveries[1] ?? -1,
+      statements.findIndex((sql) => sql.includes('SELECT id,category_id,seller_id FROM products WHERE id=$1 FOR UPDATE')),
+      statements.findIndex((sql) => sql.includes('FROM "product_variants" WHERE "id"=$1 FOR UPDATE')),
+      statements.findIndex((sql) => sql.includes('INSERT INTO "warehouse_inventories"')),
+      statements.findIndex((sql) => sql.includes('FROM "warehouse_inventories" WHERE "warehouse_id"=$1 AND "variant_id"=$2 FOR UPDATE')),
+      statements.findIndex((sql) => sql.includes('INSERT INTO "inventory_movements"')),
+    ];
+    expect(categoryDiscoveries).toHaveLength(2);
+    expect(lockOrder.every((index) => index >= 0)).toBe(true);
+    expect(lockOrder).toEqual([...lockOrder].sort((a, b) => a - b));
   });
 
   it('does not decrement a balance or write a movement when an adjustment would make stock negative', async () => {
     const query = vi.fn(async (sql: string) => {
-      if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true }];
-      if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
-      if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' }];
+      if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true, is_primary: true }];
+      const variantLockRows = mockVariantLockQueries(sql, { id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' });
+      if (variantLockRows) return variantLockRows;
       if (sql.includes('SELECT "id","on_hand_quantity" FROM "warehouse_inventories"')) return [{ id: 'balance-1', on_hand_quantity: 2 }];
       return [];
     });
@@ -347,5 +413,94 @@ describe('InventoryService', () => {
     })).rejects.toThrow(ConflictException);
     expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE "warehouse_inventories"'))).toBe(false);
     expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO "inventory_movements"'))).toBe(false);
+  });
+
+  it('requires the active primary Warehouse for legacy stock preview and resolves it by default', async () => {
+    const seller = { id: 'seller-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null };
+    const manager = { getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue(seller) })) };
+    const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM "warehouses"') && sql.includes('is_primary')) {
+        return params[1] === null
+          ? [{ id: warehouseA, is_active: true, is_primary: true }]
+          : [{ id: warehouseB, is_active: true, is_primary: false }];
+      }
+      return [];
+    });
+    const service = new InventoryService({ manager, query } as never);
+
+    await expect(service.previewLegacyStock('seller-user-1')).resolves.toMatchObject({ warehouseId: warehouseA, variants: [] });
+    await expect(service.previewLegacyStock('seller-user-1', warehouseB)).rejects.toThrow(ConflictException);
+  });
+
+  it('allows an empty cutover only with an active primary and no legacy variants, atomically setting the seller flag', async () => {
+    const seller = {
+      id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active',
+      archivedAt: null, inventoryCutoverCompleted: false,
+    };
+    const warehouse = {
+      id: warehouseA, seller_id: seller.id, name: 'Main', address: 'Address', latitude: '41', longitude: '69',
+      is_active: true, is_primary: true, priority: 100, created_at: new Date(), updated_at: new Date(),
+    };
+    let cutoverCompleted = false;
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('SELECT id FROM seller_profiles WHERE user_id=$1 FOR UPDATE')) return [{ id: seller.id }];
+      if (sql.includes('FROM "warehouses" w') && sql.includes('FOR UPDATE OF w')) return [warehouse];
+      if (sql.includes('SELECT DISTINCT p.category_id')) return [];
+      if (sql.includes('SELECT p."id" FROM "products"')) return [];
+      if (sql.includes('SELECT v."id", v."product_id", v."stock", v."inventory_source"')) return [];
+      if (sql.includes('UPDATE "seller_profiles" SET "inventory_cutover_completed"=true')) cutoverCompleted = true;
+      return [];
+    });
+    const manager = {
+      query,
+      getRepository: vi.fn(() => ({ findOneBy: vi.fn().mockResolvedValue(seller) })),
+    };
+    const transaction = vi.fn(async (callback: (tx: typeof manager) => unknown) => callback(manager));
+    const service = new InventoryService({ transaction } as never);
+
+    await expect(service.migrateLegacyStock('seller-user-1', warehouseA, [])).resolves.toMatchObject({
+      warehouseId: warehouseA, migratedCount: 0, cutoverCompleted: true, variants: [],
+    });
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(cutoverCompleted).toBe(true);
+    expect(query.mock.calls.findIndex(([sql]) => sql.includes('SELECT id FROM seller_profiles WHERE user_id=$1 FOR UPDATE')))
+      .toBeLessThan(query.mock.calls.findIndex(([sql]) => sql.includes('FOR UPDATE OF w')));
+  });
+
+  it('switches primary Warehouse after SellerProfile then sorted Warehouse locks', async () => {
+    const oldPrimary = {
+      id: warehouseB, seller_id: 'seller-1', name: 'Old', address: 'Old', latitude: '41', longitude: '69',
+      is_active: true, is_primary: true, priority: 1, created_at: new Date(), updated_at: new Date(),
+    };
+    const nextPrimary = {
+      ...oldPrimary, id: warehouseA, name: 'Next', is_primary: false,
+    };
+    const nextUpdated = { ...nextPrimary, is_primary: true };
+    const query = vi.fn(async (sql: string, _params: unknown[] = []) => {
+      if (sql.includes('SELECT seller_id FROM warehouses')) return [{ seller_id: 'seller-1' }];
+      if (sql.includes('FROM "seller_profiles"') && sql.includes('FOR UPDATE')) return [{ id: 'seller-1' }];
+      if (sql.includes('ORDER BY w."id" FOR UPDATE OF w')) return [nextPrimary, oldPrimary].sort((a, b) => a.id.localeCompare(b.id));
+      if (sql.includes('SET "is_primary"=false')) return [];
+      if (sql.includes('"is_active"=COALESCE($2')) return [];
+      if (sql.includes('FROM "warehouses" w WHERE w."id"=$1')) return [nextUpdated];
+      return [];
+    });
+    const manager = { query };
+    const service = new InventoryService({
+      transaction: vi.fn(async (callback: (tx: typeof manager) => unknown) => callback(manager)),
+    } as never);
+
+    await expect(service.adminUpdateWarehouse(warehouseA, { isPrimary: true, isActive: true }))
+      .resolves.toMatchObject({ id: warehouseA, isPrimary: true, isActive: true });
+    const lockSellerIndex = query.mock.calls.findIndex(([sql]) => sql.includes('FROM "seller_profiles"') && sql.includes('FOR UPDATE'));
+    const lockWarehousesIndex = query.mock.calls.findIndex(([sql]) => sql.includes('ORDER BY w."id" FOR UPDATE OF w'));
+    const demoteIndex = query.mock.calls.findIndex(([sql]) => sql.includes('SET "is_primary"=false'));
+    const promoteIndex = query.mock.calls.findIndex(([sql]) => String(sql).includes('"is_active"=COALESCE($2'));
+    const resultReadIndex = query.mock.calls.findIndex(([sql]) => sql.includes('FROM "warehouses" w WHERE w."id"=$1'));
+    expect(lockSellerIndex).toBeLessThan(lockWarehousesIndex);
+    expect(lockWarehousesIndex).toBeLessThan(demoteIndex);
+    expect(demoteIndex).toBeLessThan(promoteIndex);
+    expect(promoteIndex).toBeLessThan(resultReadIndex);
+    expect(query.mock.calls[demoteIndex][1]).toEqual([warehouseB]);
   });
 });

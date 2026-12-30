@@ -69,7 +69,7 @@ No version, extension, or alternative is selected in this package.
 
 **Current problem.** A recipient subject ID is linkable personal data. The schema needs a stable recipient reference, but `ON DELETE RESTRICT`, nullable `SET NULL` with a redaction marker, and an opaque reference without a direct user FK have different effects on account deletion, history, uniqueness, and reconciliation. No option is selected.
 
-**Proposed resolution.** Persist a recipient subject reference only; never store raw phone, email, Telegram destination, or Push token in the Phase A recipient columns. Privacy/Legal first approve the identity and deletion lifecycle. Security reviews access and re-identification risk. Product/Operations defines what happens when a recipient is deleted or unavailable. DBA/Platform then confirms the selected FK, nullability, and uniqueness behavior is technically sound. Do not choose the FK action before the lifecycle decision.
+**Proposed resolution.** Persist a recipient subject reference only; never store raw phone, email, Telegram destination, or Push token in the Phase A recipient columns. Privacy/Data Protection separately approves the personal-data classification and recipient lifecycle. Legal separately approves applicable legal and deletion requirements. Security separately reviews access and re-identification risk. Product/Operations defines what happens when a recipient is deleted or unavailable. DBA/Platform then confirms the selected FK, nullability, and uniqueness behavior is technically sound. Do not choose the FK action before the lifecycle decision.
 
 **Alternatives.**
 
@@ -193,7 +193,7 @@ The alternatives change evidence, retry, integrity, lock, and privacy behavior. 
 
 **Technical and security consequences.** A single transaction supports atomic DDL on the target but may limit operations that require non-transactional index creation; compatibility must be verified against DR-A01. Additive changes reduce compatibility risk but still require deployment ordering. A guarded down migration protects retained data but may intentionally refuse rollback and require a recovery/forward-fix procedure. `synchronize: false` avoids runtime schema drift.
 
-**Approvers.** DBA/Platform approves database and migration/rollback feasibility. SRE/Operations approves runbook, recovery, and operational change plan. Backend Architect confirms migration conventions and compatibility. Legal/Privacy owns retention policy and cannot be replaced by DBA approval.
+**Approvers.** DBA/Platform approves database and migration/rollback feasibility. SRE/Operations separately approves runbook, recovery, and operational change plan. Backend Architect confirms migration conventions and compatibility. Legal and Privacy/Data Protection separately own their applicable retention and privacy-policy decisions; DBA approval cannot replace them.
 
 **Phase A entry evidence — DR-A05 decision approval.** Before Phase A implementation begins, DBA/Platform and SRE/Operations review a concrete additive migration design, including proposed SQL/DDL, guarded down behavior, compatibility with `migrationsTransactionMode: 'all'` and `synchronize: false`, and the rollback/recovery runbook. Backend Architect reviews project-convention compatibility. Once these entry artifacts receive the required role-specific approvals and are recorded, DR-A05 may be approved for Phase A entry. This approves the design only; it does not authorize migration execution.
 
@@ -219,7 +219,7 @@ The alternatives change evidence, retry, integrity, lock, and privacy behavior. 
 
 1. Resolve most content from aggregates at dispatch time: smaller stored payload but couples delivery to later record state/availability and raises DR-C01 timing questions.
 2. Store a field-level allowlisted snapshot: deterministic rendering inputs but increases retained data and requires per-field classification.
-3. Store encrypted rendered content: can preserve exact content but increases PII, encryption/key-management, deletion, and retention obligations; it depends on separate Security/Privacy/Legal approval and does not inherit ADR-PII-01 approval automatically.
+3. Store encrypted rendered content: can preserve exact content but increases PII, encryption/key-management, deletion, and retention obligations; it depends on separate Security, Privacy/Data Protection, and Legal decisions within their respective authority and does not inherit ADR-PII-01 approval automatically.
 
 No storage/content/encryption option is accepted.
 

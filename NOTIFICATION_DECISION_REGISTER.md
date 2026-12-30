@@ -1,7 +1,7 @@
 # Notification Decision Register
 
-**Register status:** All decisions are `Pending`; no approval is recorded here.  
-**Source:** [`NOTIFICATION_TECHNICAL_CONTRACT.md`](NOTIFICATION_TECHNICAL_CONTRACT.md) and the existing PII ADR approval records.  
+**Register status:** All decisions are `Pending`; no approval is recorded here.
+**Source:** [`NOTIFICATION_TECHNICAL_CONTRACT.md`](NOTIFICATION_TECHNICAL_CONTRACT.md) and the existing PII ADR approval records.
 **Purpose:** Track decisions that gate Notification implementation and activation.
 
 **Decision count:** 26 total — 26 Pending, 0 Approved, 0 Rejected, 0 Deferred.
@@ -40,7 +40,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 - **Owner / approver:** Backend Architect gathers evidence; DBA/Platform is technical approver; SRE/Operations confirms deployed target. This can be an internal technical decision if those roles are assigned.
 - **Component / blocking phase:** Migration SQL, UUID defaults, partial indexes, JSONB checks, `SKIP LOCKED`; blocks Phase A.
 - **Status:** Pending.
-- **Closure evidence:** Named DBA/Platform approval with production version/service, extension/function availability, compatibility constraints, and isolated PostgreSQL test target documented.
+- **Closure evidence:** Named DBA/Platform decision with production version/service, extension/function availability, and compatibility constraints; separate SRE/Operations confirmation that the evidence matches the intended deployment target; isolated PostgreSQL test target documented.
 
 #### DR-A02 — Recipient reference, user FK, and deletion behavior
 
@@ -49,7 +49,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 - **Owner / approver:** Privacy/Data Protection separately approves personal-data classification and recipient lifecycle; Legal separately approves applicable legal and deletion requirements; Security separately reviews exposure; DBA/Platform approves FK feasibility only; Product/Operations defines missing-recipient behavior.
 - **Component / blocking phase:** Message/delivery `recipient_subject_id`, FK and uniqueness constraints; blocks Phase A schema and recipient-facing Phases B–C.
 - **Status:** Pending.
-- **Closure evidence:** Approved data-flow/field-classification decision, account-deletion behavior, FK action/nullability contract, and PostgreSQL constraint/deletion tests.
+- **Closure evidence:** Separate Privacy/Data Protection decision on data classification/lifecycle; separate Legal decision on applicable legal/deletion behavior; separate Security exposure review; Product/Operations decision on missing recipients; DBA/Platform feasibility review of the selected FK/nullability contract; and PostgreSQL constraint/deletion test plan/results at the applicable phase gate.
 
 #### DR-A03 — Notification retention, dedupe tombstones, deletion, and legal holds
 
@@ -67,7 +67,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 - **Owner / approver:** Backend Architect proposes; DBA/Platform approves database constraints, index and lock feasibility; Security separately reviews security exposure; Privacy/Data Protection separately reviews linkable recipient indexes; Product decides whether Push endpoint granularity is required (DR-C06).
 - **Component / blocking phase:** `notification_outbox`, `notification_messages`, `notification_deliveries`, `notification_delivery_attempts`, `notification_preferences`; blocks Phase A. DR-C06 must be settled or Push explicitly deferred before A fixes delivery cardinality.
 - **Status:** Pending.
-- **Closure evidence:** Reviewed ERD/DDL contract, FK actions, index justification/query plan assumptions, cardinality decision, and real PostgreSQL constraint/concurrency test plan.
+- **Closure evidence:** Reviewed ERD/DDL contract, DBA/Platform FK/index/lock decision, separate Security and Privacy/Data Protection reviews of recipient exposure/classification, Product/Operations cardinality decision including DR-C06, index/query justification, and real PostgreSQL constraint/concurrency test plan/results at the applicable phase gate.
 
 #### DR-A05 — Additive migration, transaction mode, and rollback guard
 
@@ -98,7 +98,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 - **Owner / approver:** Backend Architect owns schema versioning; Product owns required content; Security separately approves security controls and exposure; Privacy/Data Protection separately approves field classification and minimization; Legal separately approves applicable legal and retention treatment for stored content.
 - **Component / blocking phase:** Outbox `payload`, message `safe_context`, templates; blocks Phase B and all PII-bearing channel sends.
 - **Status:** Pending.
-- **Closure evidence:** Versioned JSON schema, field-by-field classification/allowlist, compatibility examples, and approved deletion/retention treatment.
+- **Closure evidence:** Versioned JSON schema; Product/Operations content decision; separate Security, Privacy/Data Protection, and Legal decisions on the field-by-field classification/allowlist and applicable retention/deletion treatment; compatibility examples; and Finance/fiscal/audit owner decisions if such records are included. No combined role response substitutes for an individual decision.
 
 #### DR-B03 — Same-key duplicate and payload-mismatch behavior
 
@@ -133,7 +133,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** Candidate is to persist a recipient subject reference only and resolve the currently approved contact immediately before dispatch, minimizing copied address data. This changes which destination receives delayed notifications and requires business/privacy approval.
 - **Alternatives:** Snapshot the contact at event time; keep a versioned contact reference; cancel if contact changes. A snapshot increases stored PII and retention burden; send-time lookup may route to a newer address.
-- **Owner / approver:** Product/Operations owns delivery semantics; Privacy/Legal approve data treatment; Security reviews access; Backend Architect/DBA implement the approved reference/FK contract.
+- **Owner / approver:** Product/Operations owns delivery semantics; Privacy/Data Protection separately approves personal-data treatment; Legal separately approves applicable legal handling; Security separately reviews access; Backend Architect/DBA implement the approved reference/FK contract.
 - **Component / blocking phase:** Message recipient reference, user/contact query, provider request; blocks Phase C and may change Phase A schema.
 - **Status:** Pending.
 - **Closure evidence:** Approved event-category policy describing lookup point, changed/deleted contact behavior, and tests for contact changes before dispatch.
@@ -142,7 +142,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** Recheck preference immediately before provider call and suppress a disallowed queued delivery. Explicitly define the remaining check-to-send race; a DB transaction cannot atomically include a remote provider call.
 - **Alternatives:** Check only at enqueue; transactionally lock preference until claim then release before send; classify some event categories as non-optional. Each has different consent, latency, and race semantics.
-- **Owner / approver:** Product owns categories/defaults; Legal/Privacy approve consent and opt-out semantics; Security reviews authorization; Backend Architect implements read/check.
+- **Owner / approver:** Product owns categories/defaults; Legal separately approves applicable consent/opt-out requirements; Privacy/Data Protection separately approves personal-data and preference treatment; Security separately reviews authorization; Backend Architect implements read/check.
 - **Component / blocking phase:** `NotificationPreferenceService`, outbox expansion, delivery worker; blocks optional/marketing Phase C sends and all preference-dependent activation.
 - **Status:** Pending.
 - **Closure evidence:** Approved category/default/mandatory matrix, race policy, consent-history requirement, and PostgreSQL concurrent opt-out vs dispatch test.
@@ -160,7 +160,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** If provider idempotency is documented, retry `retry_wait` with the same stable delivery key. Without that guarantee, store `unknown`, alert, and do not auto-resend until event-category policy explicitly accepts duplicate risk.
 - **Alternatives:** At-least-once retry despite duplicates; at-most-once and never resend; operator review. No option is accepted for all event classes.
-- **Owner / approver:** Product/Operations owns duplicate-vs-missed-notice tradeoff; provider owner proves idempotency scope; Security reviews replay; SRE defines alerting; Legal/Privacy reviews sensitive categories.
+- **Owner / approver:** Product/Operations owns duplicate-vs-missed-notice tradeoff; provider owner proves idempotency scope; Security separately reviews replay controls; SRE defines alerting; Legal separately reviews applicable obligations; Privacy/Data Protection separately reviews sensitive-category handling.
 - **Component / blocking phase:** Delivery worker, state transitions, provider idempotency key; blocks Phase C/D and channel activation where outcomes can be ambiguous.
 - **Status:** Pending.
 - **Closure evidence:** Per-provider capability and key scope/window, per-event-category resend matrix, and PostgreSQL/fake-provider timeout-after-acceptance test.
@@ -178,7 +178,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** Base contract is one logical delivery per `(outbox_event_id, channel, recipient_subject_id)`. Defer Push activation unless product accepts provider-side account fan-out or an endpoint table is approved before Phase A schema is fixed.
 - **Alternatives:** One delivery per user/channel; one delivery per registered device; one provider request per token with endpoint-specific retry. Per-device retry requires endpoint identity, revocation, storage, and extra constraints.
-- **Owner / approver:** Product decides device-level delivery behavior; Privacy/Security approve push-token processing; DBA/Platform reviews endpoint schema/FKs/indexes; provider owner confirms API fan-out semantics.
+- **Owner / approver:** Product decides device-level delivery behavior; Privacy/Data Protection separately approves token classification/lifecycle; Security separately approves token access/security controls; DBA/Platform reviews endpoint schema/FKs/indexes; provider owner confirms API fan-out semantics.
 - **Component / blocking phase:** Delivery unique key, Push endpoint store, token lifecycle; blocks Push-specific Phase E and blocks Phase A only if endpoint-level rows are required in the initial schema.
 - **Status:** Pending.
 - **Closure evidence:** Approved device fan-out contract, token lifecycle/access/erasure rules, endpoint schema decision, and multi-device PostgreSQL concurrency/revocation tests. Otherwise record Push as deferred and excluded from activation.
@@ -216,7 +216,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** No automatic payload edits or blind replay. Require least-privilege operator access, audited replay intent, stable original event/delivery references, and an explicit policy for changed recipient/provider/content.
 - **Alternatives:** Auto-replay all dead letters; allow unrestricted admin reset; create a new replay event with a linked original ID. The latter may be appropriate but requires a defined audit key.
-- **Owner / approver:** Support/Operations owns runbook; Security approves roles/access; Product owns duplicate/missed-notice impact; Legal/Privacy approves history and replay retention where personal data is involved.
+- **Owner / approver:** Support/Operations owns runbook; Security separately approves roles/access; Product owns duplicate/missed-notice impact; Legal separately approves applicable history/retention requirements; Privacy/Data Protection separately approves personal-data handling where applicable.
 - **Component / blocking phase:** Dead-letter tooling, status reset/replay endpoint/CLI; blocks Phase D operational readiness and production activation.
 - **Status:** Pending.
 - **Closure evidence:** Named role/permission matrix, replay state machine, audit record, operator runbook, and PostgreSQL test proving replay cannot duplicate completed deliveries silently.
@@ -236,7 +236,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** Select and approve a provider independently for each of SMS, Email, Telegram, and Push; keep a channel disabled until its contract and owner are recorded.
 - **Alternatives:** One provider for all channels; defer unsupported channels; multiple providers with failover. Failover affects idempotency, state reconciliation, recipient routing, and cost.
-- **Owner / approver:** Named provider owner per channel; Product approves channel availability/content; Legal/Privacy/Security review data-processing terms; Finance approves commercial/cost terms where required.
+- **Owner / approver:** Named provider owner per channel; Product approves channel availability/content; Legal separately reviews applicable data-processing terms; Privacy/Data Protection separately reviews personal-data processing; Security separately reviews security terms/controls; Finance approves commercial/cost terms where required.
 - **Component / blocking phase:** Provider registry/config and adapter selection; blocks each channel's Phase E implementation/activation, not unrelated approved channels.
 - **Status:** Pending.
 - **Closure evidence:** Provider name, owner, API/spec version, sandbox evidence, supported countries/recipient formats, data terms, idempotency/receipt/rate-limit/error contract, and approved failover policy or explicit no-failover decision.
@@ -245,7 +245,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** Do not enable Push until one of two scopes is approved: one logical user delivery with provider-managed fan-out, or per-device endpoint rows with revocation and per-endpoint retry. The contract currently does not include an endpoint table.
 - **Alternatives:** Single token per user; multiple endpoints in JSON; normalized endpoint table. JSON arrays make per-token revocation, dedupe, and concurrency harder to enforce.
-- **Owner / approver:** Product and provider owner define fan-out; Privacy/Security approve token classification/access/erasure; DBA/Platform approves schema and indexes.
+- **Owner / approver:** Product and provider owner define fan-out; Privacy/Data Protection separately approves token classification/erasure; Security separately approves access/security controls; DBA/Platform approves schema and indexes.
 - **Component / blocking phase:** Push adapter, token registry, delivery key and `notification_deliveries`; blocks Push Phase E. If endpoint rows are selected, reopen DR-A04 and Phase A before migration.
 - **Status:** Pending.
 - **Closure evidence:** Approved device model, token enrollment/revocation/update rules, retention/erasure policy, unique key/FK design, provider sandbox tests, and real PostgreSQL multi-device tests.
@@ -272,7 +272,7 @@ Notification-specific handling must be reviewed alongside the relevant ADRs wher
 
 - **Recommended option:** Version templates immutably, render from allowlisted context, and store the exact template version/locale with the message. Keep contact/body out of persistent payload unless a separately approved content snapshot policy requires it.
 - **Alternatives:** Render from current template at every retry; persist the full rendered message; provider-managed templates. Each changes retry fidelity and PII exposure.
-- **Owner / approver:** Product/content owner and Localization approve wording and locale behavior; Legal/Privacy/Security approve regulated/PII content and context fields; Backend Architect owns template versioning.
+- **Owner / approver:** Product/content owner and Localization approve wording and locale behavior; Legal separately approves applicable legal content requirements; Privacy/Data Protection separately approves personal-data content/context; Security separately approves content/access controls; Backend Architect owns template versioning.
 - **Component / blocking phase:** `NotificationTemplateService`, `template_key/version`, safe context, channel payload; blocks Phase E content deployment.
 - **Status:** Pending.
 - **Closure evidence:** Approved catalog/versioning rules, translations/content sign-off, field allowlist, missing-template behavior, rendering tests, and retention classification.
@@ -318,8 +318,8 @@ These remain **Pending** until the authorized technical owner records evidence. 
 1. **DR-A02 — Recipient reference/FK/deletion contract:** Privacy/Data Protection separately approves personal-data classification/lifecycle; Legal separately approves applicable legal/deletion requirements; Security separately reviews exposure; DBA/Platform confirms technical feasibility.
 2. **DR-A03 — Retention, dedupe tombstone, erasure and legal-hold matrix:** Legal and Privacy/Data Protection record separate decisions; Finance/Accounting approves applicable financial needs; Security and Audit-Control Owner separately review their domains; SRE/Operations supplies a separate cleanup/restore runbook approval; DBA/Platform validates backup/FK feasibility only.
 3. **DR-A01 — Actual production PostgreSQL version/capabilities:** DBA/Platform supplies verifiable environment evidence; do not use the test image as a proxy.
-4. **DR-A04 — Final schema constraints and delivery cardinality:** Backend Architect proposes; DBA/Platform reviews; Product/Privacy resolve recipient and Push scope.
-5. **DR-A05 — Migration/rollback and operational change plan:** DBA/Platform and SRE approve technical plan after the schema and retention decisions are closed. Approval here still does not authorize migration execution.
+4. **DR-A04 — Final schema constraints and delivery cardinality:** Backend Architect proposes; DBA/Platform reviews database feasibility; Security and Privacy/Data Protection record separate recipient exposure/classification reviews; Product/Operations decides initial Push scope and delivery cardinality.
+5. **DR-A05 — Migration/rollback and operational change plan:** DBA/Platform separately approves database feasibility; SRE/Operations separately approves the recovery/runbook plan; Backend Architect reviews compatibility after the schema and retention decisions are closed. Approval here still does not authorize migration execution.
 
 ## 7. Approval evidence template
 

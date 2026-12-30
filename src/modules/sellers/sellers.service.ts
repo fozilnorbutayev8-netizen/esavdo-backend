@@ -4,8 +4,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { QueryFailedError, Repository } from 'typeorm';
+import { DataSource, QueryFailedError, Repository } from 'typeorm';
 import { User } from '../users/user.entity.js';
+import { Warehouse } from '../inventory/warehouse.entity.js';
 import { ApplySellerProfileDto } from './dto/apply-seller-profile.dto.js';
 import { SellerProfileResponseDto } from './dto/seller-profile-response.dto.js';
 import {
@@ -21,27 +22,75 @@ export class SellersService {
   constructor(
     @InjectRepository(SellerProfile)
     private readonly sellerProfilesRepository: Repository<SellerProfile>,
+    private readonly dataSource: DataSource,
   ) {}
 
   async applyForProfile(
     userId: string,
     dto: ApplySellerProfileDto,
   ): Promise<SellerProfileResponseDto> {
-    const existing = await this.sellerProfilesRepository.findOne({
-      where: { user: { id: userId } },
-    });
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        // Reapplication must serialize on SellerProfile before touching its
+        // Warehouse, matching the global SellerProfile → Warehouse order.
+        const locked = await manager.query(
+          'SELECT "id" FROM "seller_profiles" WHERE "user_id"=$1 FOR UPDATE',
+          [userId],
+        ) as Array<{ id: string }>;
+        const profileRepository = manager.getRepository(SellerProfile);
 
-    if (existing && existing.approvalStatus !== SellerApprovalStatus.REJECTED) {
-      throw new ConflictException('Seller profili allaqachon mavjud');
-    }
+        if (locked[0]) {
+          const existing = await profileRepository.findOneBy({ id: locked[0].id });
+          if (!existing) throw new NotFoundException('Seller profili topilmadi');
+          if (existing.approvalStatus !== SellerApprovalStatus.REJECTED) {
+            throw new ConflictException('Seller profili allaqachon mavjud');
+          }
 
-    if (existing) {
-      const result = await this.sellerProfilesRepository.update(
-        {
-          id: existing.id,
-          approvalStatus: SellerApprovalStatus.REJECTED,
-        },
-        {
+          const inactivePrimaries = await manager.query(
+            `SELECT "id" FROM "warehouses"
+             WHERE "seller_id"=$1 AND "is_primary"=true AND "is_active"=false
+             ORDER BY "id" FOR UPDATE`,
+            [existing.id],
+          ) as Array<{ id: string }>;
+          if (inactivePrimaries.length !== 1) {
+            throw new ConflictException(
+              'Qayta ariza uchun yagona inactive primary Warehouse topilmadi',
+            );
+          }
+
+          const result = await profileRepository.update(
+            { id: existing.id, approvalStatus: SellerApprovalStatus.REJECTED },
+            {
+              businessName: dto.businessName,
+              businessDescription: dto.businessDescription ?? null,
+              contactPhone: dto.contactPhone ?? null,
+              contactEmail: dto.contactEmail ?? null,
+              approvalStatus: SellerApprovalStatus.PENDING,
+              reviewedAt: null,
+              reviewedByUserId: null,
+              rejectionReason: null,
+            },
+          );
+          if (result.affected !== 1) {
+            throw new ConflictException(
+              'Seller arizasi parallel o‘zgardi; qayta urinib ko‘ring',
+            );
+          }
+
+          const warehouseRepository = manager.getRepository(Warehouse);
+          await warehouseRepository.update(inactivePrimaries[0].id, {
+            name: dto.warehouse.name.trim(),
+            address: dto.warehouse.address.trim(),
+            latitude: String(dto.warehouse.latitude),
+            longitude: String(dto.warehouse.longitude),
+          });
+          const resubmitted = await profileRepository.findOneBy({ id: existing.id });
+          if (!resubmitted) throw new NotFoundException('Seller profili topilmadi');
+          return SellerProfileResponseDto.from(resubmitted);
+        }
+
+        const profile = profileRepository.create({
+          user: { id: userId } as User,
           businessName: dto.businessName,
           businessDescription: dto.businessDescription ?? null,
           contactPhone: dto.contactPhone ?? null,
@@ -50,45 +99,30 @@ export class SellersService {
           reviewedAt: null,
           reviewedByUserId: null,
           rejectionReason: null,
-        },
-      );
-      if (result.affected !== 1) {
-        throw new ConflictException(
-          'Seller arizasi parallel o‘zgardi; qayta urinib ko‘ring',
-        );
-      }
-
-      const resubmitted = await this.sellerProfilesRepository.findOne({
-        where: { user: { id: userId } },
+          sellerStatus: SellerAccountStatus.ACTIVE,
+          blockedAt: null,
+          blockedByUserId: null,
+          blockReason: null,
+          productLimit: 0,
+          productLimitUnlimited: false,
+          variantLimit: 0,
+          variantLimitUnlimited: false,
+          archivedAt: null,
+          inventoryCutoverCompleted: false,
+        });
+        const saved = await profileRepository.save(profile);
+        const warehouseRepository = manager.getRepository(Warehouse);
+        await warehouseRepository.save(warehouseRepository.create({
+          seller: saved,
+          name: dto.warehouse.name.trim(),
+          address: dto.warehouse.address.trim(),
+          latitude: String(dto.warehouse.latitude),
+          longitude: String(dto.warehouse.longitude),
+          isPrimary: true,
+          isActive: false,
+        }));
+        return SellerProfileResponseDto.from(saved);
       });
-      if (!resubmitted) throw new NotFoundException('Seller profili topilmadi');
-      return SellerProfileResponseDto.from(resubmitted);
-    }
-
-    const profile = this.sellerProfilesRepository.create({
-      user: { id: userId } as User,
-      businessName: dto.businessName,
-      businessDescription: dto.businessDescription ?? null,
-      contactPhone: dto.contactPhone ?? null,
-      contactEmail: dto.contactEmail ?? null,
-      approvalStatus: SellerApprovalStatus.PENDING,
-      reviewedAt: null,
-      reviewedByUserId: null,
-      rejectionReason: null,
-      sellerStatus: SellerAccountStatus.ACTIVE,
-      blockedAt: null,
-      blockedByUserId: null,
-      blockReason: null,
-      productLimit: 0,
-      productLimitUnlimited: false,
-      variantLimit: 0,
-      variantLimitUnlimited: false,
-      archivedAt: null,
-    });
-
-    try {
-      const saved = await this.sellerProfilesRepository.save(profile);
-      return SellerProfileResponseDto.from(saved);
     } catch (error) {
       if (this.isSellerUserUniqueViolation(error)) {
         throw new ConflictException('Seller profili allaqachon mavjud');

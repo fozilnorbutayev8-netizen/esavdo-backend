@@ -6,7 +6,7 @@
 
 - Loyiha: eSavdo — O‘zbekiston uchun universal e-commerce platforma.
 - Backend: NestJS va TypeScript.
-- Database: PostgreSQL 17; ORM: TypeORM.
+- Database: PostgreSQL; Cart PostgreSQL integration test muhiti PostgreSQL 17’dan foydalanadi; production major/minor versiyasi hali tekshirilmagan va tasdiqlanmagan; ORM: TypeORM.
 - Cache va OTP storage: Redis.
 - Container: Docker / Docker Compose.
 - Arxitektura: Modular Monolith.

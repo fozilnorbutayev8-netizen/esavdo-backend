@@ -7,6 +7,10 @@ import { SellerProfile } from '../sellers/seller-profile.entity.js';
 
 @Entity('warehouses')
 @Index('IDX_warehouses_seller_active_priority', ['seller', 'isActive', 'priority'])
+@Index('UQ_warehouses_active_primary_per_seller', ['seller'], {
+  unique: true,
+  where: '"is_active" = true AND "is_primary" = true',
+})
 @Check('CHK_warehouses_coordinates_pair', '("latitude" IS NULL) = ("longitude" IS NULL)')
 @Check('CHK_warehouses_latitude', '"latitude" BETWEEN -90 AND 90')
 @Check('CHK_warehouses_longitude', '"longitude" BETWEEN -180 AND 180')
@@ -21,6 +25,7 @@ export class Warehouse {
   @Column({ name: 'latitude', type: 'numeric', precision: 9, scale: 6 }) latitude: string;
   @Column({ name: 'longitude', type: 'numeric', precision: 9, scale: 6 }) longitude: string;
   @Column({ name: 'is_active', type: 'boolean', default: true }) isActive: boolean;
+  @Column({ name: 'is_primary', type: 'boolean', default: false }) isPrimary: boolean;
   @Column({ name: 'priority', type: 'integer', default: 100 }) priority: number;
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) createdAt: Date;
   @UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' }) updatedAt: Date;

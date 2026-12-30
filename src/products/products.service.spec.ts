@@ -11,6 +11,7 @@ const seller = Object.assign(new SellerProfile(), {
   id: 'seller-profile-1', userId: 'seller-user-1', approvalStatus: SellerApprovalStatus.APPROVED,
   sellerStatus: SellerAccountStatus.ACTIVE, archivedAt: null, productLimit: 10,
   productLimitUnlimited: false, variantLimit: 10, variantLimitUnlimited: false,
+  inventoryCutoverCompleted: false,
 });
 
 function fixture(options: { owner?: SellerProfile; product?: Product | null; failVariantSave?: boolean; realVariants?: number; hasPrimaryImage?: boolean } = {}) {
@@ -95,6 +96,54 @@ describe('ProductsService', () => {
     }));
     expect(created.status).toBe(ProductStatus.DRAFT);
     expect(created.variants).toHaveLength(1);
+  });
+
+  it('post-cutover createProduct uses warehouse source and zero stock', async () => {
+    const cutoverSeller = Object.assign(new SellerProfile(), seller, { inventoryCutoverCompleted: true });
+    const f = fixture({ owner: cutoverSeller });
+    await f.service.createProduct('seller-user-1', {
+      categoryId: 'category-1', name: 'Camera', priceUzs: 100,
+    });
+    expect(f.variantsRepo.create).toHaveBeenCalledWith(expect.objectContaining({
+      inventorySource: 'warehouse', stock: 0,
+    }));
+  });
+
+  it('post-cutover createProduct rejects positive stock', async () => {
+    const cutoverSeller = Object.assign(new SellerProfile(), seller, { inventoryCutoverCompleted: true });
+    const f = fixture({ owner: cutoverSeller });
+    await expect(f.service.createProduct('seller-user-1', {
+      categoryId: 'category-1', name: 'Camera', priceUzs: 100, stock: 5,
+    })).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('pre-cutover createProduct keeps legacy source and provided stock', async () => {
+    const f = fixture();
+    await f.service.createProduct('seller-user-1', {
+      categoryId: 'category-1', name: 'Camera', priceUzs: 100, stock: 5,
+    });
+    expect(f.variantsRepo.create).toHaveBeenCalledWith(expect.objectContaining({
+      inventorySource: 'legacy', stock: 5,
+    }));
+  });
+
+  it('post-cutover addVariant uses warehouse source and zero stock', async () => {
+    const cutoverSeller = Object.assign(new SellerProfile(), seller, { inventoryCutoverCompleted: true });
+    const f = fixture({ owner: cutoverSeller });
+    await f.service.addVariant('seller-user-1', 'product-1', {
+      name: 'Red', priceUzs: 1000,
+    });
+    expect(f.variantsRepo.create).toHaveBeenCalledWith(expect.objectContaining({
+      inventorySource: 'warehouse', stock: 0,
+    }));
+  });
+
+  it('post-cutover addVariant rejects positive stock', async () => {
+    const cutoverSeller = Object.assign(new SellerProfile(), seller, { inventoryCutoverCompleted: true });
+    const f = fixture({ owner: cutoverSeller });
+    await expect(f.service.addVariant('seller-user-1', 'product-1', {
+      name: 'Red', priceUzs: 1000, stock: 2,
+    })).rejects.toBeInstanceOf(ConflictException);
   });
 
   it('rolls product creation back when default variant creation fails', async () => {
@@ -210,6 +259,38 @@ describe('ProductsService', () => {
     await expect(f.service.updateVariantStock('seller-user-1', 'product-1', 'variant-1', { stock: 12 }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(f.variantsRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('post-cutover updateVariantStock rejects legacy variant stock mutation', async () => {
+    const cutoverSeller = Object.assign(new SellerProfile(), seller, { inventoryCutoverCompleted: true });
+    const f = fixture({ owner: cutoverSeller });
+    f.productValue.status = ProductStatus.APPROVED;
+    f.variantValue.inventorySource = 'legacy';
+    await expect(f.service.updateVariantStock('seller-user-1', 'product-1', 'variant-1', { stock: 12 }))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(f.variantsRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('post-cutover updateVariantOperations rejects mixed payload legacy stock mutation', async () => {
+    const cutoverSeller = Object.assign(new SellerProfile(), seller, { inventoryCutoverCompleted: true });
+    const f = fixture({ owner: cutoverSeller });
+    f.productValue.status = ProductStatus.APPROVED;
+    f.variantValue.inventorySource = 'legacy';
+    await expect(f.service.updateVariantOperations('seller-user-1', 'product-1', 'variant-1', {
+      priceUzs: 300000, stock: 20,
+    })).rejects.toBeInstanceOf(ConflictException);
+    expect(f.variantsRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('post-cutover price-only and warehouse-code-only updates still succeed', async () => {
+    const cutoverSeller = Object.assign(new SellerProfile(), seller, { inventoryCutoverCompleted: true });
+    const f = fixture({ owner: cutoverSeller });
+    f.productValue.status = ProductStatus.APPROVED;
+    f.variantValue.inventorySource = 'legacy';
+    await expect(f.service.updateVariantPrice('seller-user-1', 'product-1', 'variant-1', { priceUzs: 250000 }))
+      .resolves.toEqual({ id: 'variant-1', priceUzs: 250000 });
+    await expect(f.service.updateWarehouseCode('seller-user-1', 'product-1', 'variant-1', { sellerWarehouseCode: 'WH-9' }))
+      .resolves.toEqual({ id: 'variant-1', sellerWarehouseCode: 'WH-9' });
   });
 
   it('only returns approved products from active sellers and categories publicly', async () => {

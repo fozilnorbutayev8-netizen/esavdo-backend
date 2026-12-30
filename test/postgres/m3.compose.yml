@@ -1,0 +1,21 @@
+services:
+  m3-postgres:
+    image: postgres:17
+    container_name: ${M3_TEST_CONTAINER_NAME:?M3_TEST_CONTAINER_NAME is required}
+    environment:
+      POSTGRES_DB: esavdo_m3_test
+      POSTGRES_USER: m3_test
+      POSTGRES_PASSWORD: ${M3_TEST_POSTGRES_PASSWORD:?M3_TEST_POSTGRES_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${M3_TEST_POSTGRES_PORT:?M3_TEST_POSTGRES_PORT is required}:5432"
+    volumes:
+      - m3_pg_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U m3_test -d esavdo_m3_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  m3_pg_test_data:
+    name: ${M3_TEST_VOLUME_NAME:?M3_TEST_VOLUME_NAME is required}

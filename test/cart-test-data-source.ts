@@ -6,6 +6,7 @@ import { AuthSession } from '../src/modules/auth/sessions/auth-session.entity.js
 import { Permission } from '../src/modules/roles/permission.entity.js';
 import { Role } from '../src/modules/roles/role.entity.js';
 import { SellerProfile } from '../src/modules/sellers/seller-profile.entity.js';
+import { Warehouse } from '../src/modules/inventory/warehouse.entity.js';
 import { User } from '../src/modules/users/user.entity.js';
 import { AttributeDefinition } from '../src/products/categories/attribute-definition.entity.js';
 import { AttributeOption } from '../src/products/categories/attribute-option.entity.js';
@@ -17,14 +18,17 @@ import { CategoryTranslation } from '../src/products/categories/category-transla
 import { ProductAttributeValue } from '../src/products/product-attribute-value.entity.js';
 import { ProductImage } from '../src/products/product-image.entity.js';
 import { Product } from '../src/products/product.entity.js';
+import { ProductRevision } from '../src/products/product-revision.entity.js';
 import { ProductVariant } from '../src/products/product-variant.entity.js';
 import { CreateCarts1796230000000 } from '../src/database/migrations/1796230000000-CreateCarts.js';
 import { CreateWarehousesAndInventory1796240000000 } from '../src/database/migrations/1796240000000-CreateWarehousesAndInventory.js';
+import { AddWarehousePrimaryAndSellerInventoryCutover1798444481000 } from '../src/database/migrations/1798444481000-AddWarehousePrimaryAndSellerInventoryCutover.js';
 import { AddRolesAndPermissions1795894739297 } from '../src/database/migrations/1795894739297-AddRolesAndPermissions.js';
 import { CreateProductsAndVariants1796070000000 } from '../src/database/migrations/1796070000000-CreateProductsAndVariants.js';
 import { CreateAttributesAndTranslations1796050000000 } from '../src/database/migrations/1796050000000-CreateAttributesAndTranslations.js';
 import { CreateCategoryAttributes1796060000000 } from '../src/database/migrations/1796060000000-CreateCategoryAttributes.js';
 import { CreateProductAttributeValues1796080000000 } from '../src/database/migrations/1796080000000-CreateProductAttributeValues.js';
+import { CreateProductRevisions1796090000000 } from '../src/database/migrations/1796090000000-CreateProductRevisions.js';
 import { AddProductReviewMetadata1796110000000 } from '../src/database/migrations/1796110000000-AddProductReviewMetadata.js';
 import { ArchiveProductAttributeValues1796120000000 } from '../src/database/migrations/1796120000000-ArchiveProductAttributeValues.js';
 import { CreateCategoriesAndTranslations1796030000000 } from '../src/database/migrations/1796030000000-CreateCategoriesAndTranslations.js';
@@ -209,10 +213,12 @@ function createCartTestDataSource(): DataSource {
     CreateCategoryAttributes1796060000000,
     CreateProductsAndVariants1796070000000,
     CreateProductAttributeValues1796080000000,
+    CreateProductRevisions1796090000000,
     AddProductReviewMetadata1796110000000,
     ArchiveProductAttributeValues1796120000000,
     CreateCarts1796230000000,
     CreateWarehousesAndInventory1796240000000,
+    AddWarehousePrimaryAndSellerInventoryCutover1798444481000,
   ];
   let previousTimestamp = 0;
   const seenTimestamps = new Set<number>();
@@ -233,9 +239,9 @@ function createCartTestDataSource(): DataSource {
     ...CART_TEST_DATABASE_TARGET,
     // Include product entity metadata so PostgreSQL integration tests can run ProductsService transactions.
     entities: [
-      User, Role, Permission, SellerProfile, AuthSession,
+      User, Role, Permission, SellerProfile, Warehouse, AuthSession,
       Category, CategoryTranslation, CategoryAttribute, AttributeDefinition, AttributeTranslation,
-      AttributeOption, AttributeOptionTranslation, Product, ProductVariant, ProductAttributeValue, ProductImage,
+      AttributeOption, AttributeOptionTranslation, Product, ProductRevision, ProductVariant, ProductAttributeValue, ProductImage,
     ],
     migrations,
     migrationsRun: false,

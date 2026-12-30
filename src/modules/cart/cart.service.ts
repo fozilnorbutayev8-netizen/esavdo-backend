@@ -139,15 +139,17 @@ export class CartService {
     return this.dataSource.transaction(async (manager) => {
       const cartId = await this.lockExistingCart(manager, userId);
       const existing = await manager.query(
-        'SELECT "id" FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2 FOR UPDATE',
+        'SELECT "id", "quantity" FROM "cart_items" WHERE "cart_id" = $1 AND "variant_id" = $2 FOR UPDATE',
         [cartId, variantId],
-      ) as Array<{ id: string }>;
+      ) as Array<{ id: string; quantity: number }>;
       if (!existing.length) throw new NotFoundException('Savat elementi topilmadi');
 
       const variant = await this.lockVariantAfterCartRows(manager, variantId);
       if (!variant) throw new NotFoundException('Variant topilmadi');
-      if (variant.stock < quantity) {
-        throw new ConflictException('Ombordagi mavjud miqdor yetarli emas');
+      // Keep cleanup possible for unavailable items. Any increase must pass the
+      // same current sellability checks as addItem while the product rows are locked.
+      if (quantity > existing[0].quantity) {
+        await this.assertVariantSellable(manager, variant, quantity);
       }
       await manager.query(
         'UPDATE "cart_items" SET "quantity" = $1, "updated_at" = now() WHERE "id" = $2',

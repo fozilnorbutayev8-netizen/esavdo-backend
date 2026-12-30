@@ -124,6 +124,9 @@ export class SellerProfile {
   @Column({ name: 'archived_at', type: 'timestamp', nullable: true })
   archivedAt: Date | null;
 
+  @Column({ name: 'inventory_cutover_completed', type: 'boolean', default: false })
+  inventoryCutoverCompleted: boolean;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 

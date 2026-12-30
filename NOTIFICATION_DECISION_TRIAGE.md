@@ -80,7 +80,7 @@ These decisions gate Phase A and B. Internal technical analysis can prepare alte
 ### DR-A05 — Additive migration, transaction mode, and rollback guard
 
 - **Why this group:** The current runner uses `migrationsTransactionMode: 'all'` and `synchronize: false`; deployment and safe rollback require DBA/Platform/SRE review.
-- **Blocks:** Phase A migration execution.
+- **Blocks:** Phase A implementation entry until the migration design and role reviews are approved. Running any migration additionally requires a separate execution/change authorization.
 - **Recommended option:** New timestamped additive migration, preserve current runner settings, and make down migration refuse to drop retained data. Do not change existing production migrations.
 - **Phase A entry / DR decision evidence:** Reviewed additive migration design, including proposed SQL/DDL and guarded down behavior; compatibility with `migrationsTransactionMode: 'all'` and `synchronize: false`; DBA/Platform decision; SRE/Operations runbook decision; Backend Architect compatibility review. Record DR-A05 as Approved for entry only after these design approvals are evidenced. This does not authorize migration execution.
 - **Phase A exit / acceptance evidence:** After separately authorized implementation, isolated PostgreSQL tests prove apply/no-op behavior, refusal to roll back with retained rows, safe rollback on an empty test database, and constraint checks. These are phase-completion tests, not Phase A entry prerequisites.
@@ -128,7 +128,7 @@ These do not need final resolution to design/implement A or an outbox-only B, pr
 - **Why deferred:** No provider dispatch occurs in A/B. An outbox-only B can carry an approved recipient subject reference and no raw destination.
 - **Blocks:** Phase C; if event-time contact snapshots are later required, reopen Phase A and obtain data/retention approval before adding fields.
 - **Recommended option:** Candidate is reference-only and send-time contact resolution to minimize duplicate PII; it is not selected.
-- **Evidence/approval:** Product/Operations delivery semantics; Privacy/Legal data treatment; Security access review; tests for changed/deleted contacts.
+- **Evidence/approval:** Product/Operations delivery semantics; separate Privacy/Data Protection and Legal decisions on data treatment; separate Security access review; tests for changed/deleted contacts.
 - **Earliest resolution:** Before Phase C design is frozen.
 
 ### DR-C02 — Preference defaults, mandatory categories, and opt-out race
@@ -136,7 +136,7 @@ These do not need final resolution to design/implement A or an outbox-only B, pr
 - **Why deferred:** A/B can store candidate messages/deliveries without sending; preference enforcement is required before dispatch, not before a schema-only or outbox-only phase.
 - **Blocks:** Phase C delivery and all preference-dependent activation.
 - **Recommended option:** Recheck immediately before provider call and suppress disallowed work, while explicitly documenting the non-atomic check-to-send race.
-- **Evidence/approval:** Product category/default matrix; Legal/Privacy consent/opt-out semantics; PostgreSQL concurrent opt-out/dispatch test.
+- **Evidence/approval:** Product category/default matrix; separate Legal decision on applicable consent/opt-out requirements; separate Privacy/Data Protection decision on preference/data treatment; PostgreSQL concurrent opt-out/dispatch test.
 - **Earliest resolution:** Before Phase C delivery worker sends any recipient data.
 
 ### DR-C03 — Provider acceptance, delivery receipt, and status semantics
@@ -184,7 +184,7 @@ These do not need final resolution to design/implement A or an outbox-only B, pr
 - **Why deferred:** A/B can create dead-letter states without operator tooling or replay. Manual recovery authority is needed before D operations or production traffic.
 - **Blocks:** Phase D replay tooling and production operational readiness.
 - **Recommended option:** Least-privilege, audited operator replay; do not edit original payload silently; use linked replay identity.
-- **Evidence/approval:** Support/Operations runbook; Security access roles; Product duplicate risk; Legal/Privacy history handling; PostgreSQL replay uniqueness tests.
+- **Evidence/approval:** Support/Operations runbook; separate Security access-role review; Product duplicate risk; separate Legal and Privacy/Data Protection decisions on applicable history handling; PostgreSQL replay uniqueness tests.
 - **Earliest resolution:** Before Phase D tooling and before any production channel is enabled.
 
 ### DR-D05 — Monitoring thresholds and SLO
@@ -200,7 +200,7 @@ These do not need final resolution to design/implement A or an outbox-only B, pr
 - **Why deferred:** No live adapter is needed for A/B. Each channel has independent external API, data, cost, idempotency, and receipt contracts.
 - **Blocks:** Only the selected channel's Phase E adapter/activation.
 - **Recommended option:** Approve one provider and owner separately for SMS, Email, Telegram, and Push; leave any unapproved channel disabled.
-- **Evidence/approval:** Provider owner docs/sandbox; Legal/Privacy/Security data terms; Product channel scope; Finance commercial review where applicable.
+- **Evidence/approval:** Provider owner docs/sandbox; separate Legal review of applicable data terms, Privacy/Data Protection review of personal-data processing, and Security review of security controls; Product channel scope; Finance commercial review where applicable.
 - **Earliest resolution:** When the relevant channel is prioritized, before its Phase E adapter work.
 
 ### DR-E02 — Push endpoint and multi-device token lifecycle
@@ -208,7 +208,7 @@ These do not need final resolution to design/implement A or an outbox-only B, pr
 - **Why deferred:** Only Push endpoint-level delivery requires this storage. The current model can explicitly exclude Push and avoid premature token schema.
 - **Blocks:** Push Phase E; if endpoint rows are selected, it reopens DR-A04 and Phase A before migration.
 - **Recommended option:** Defer Push and endpoint storage until Product/provider confirm whether one logical user request can fan out safely.
-- **Evidence/approval:** Product/provider fan-out; Privacy/Security token storage/deletion; DBA/Platform schema; endpoint revocation/concurrency tests.
+- **Evidence/approval:** Product/provider fan-out; separate Privacy/Data Protection decision on token classification/deletion and Security decision on token access/controls; DBA/Platform schema; endpoint revocation/concurrency tests.
 - **Earliest resolution:** Before Push Phase E; if per-device rows are wanted from day one, before Phase A schema freeze.
 
 ### DR-E03 — Provider credentials and secret rotation
@@ -232,20 +232,20 @@ These do not need final resolution to design/implement A or an outbox-only B, pr
 - **Why deferred:** A/B can use event/template keys and synthetic fixtures; final channel content/localization is not needed to prove transactional outbox behavior.
 - **Blocks:** Phase E content deployment; field allowlist portions of DR-B02 must still be approved before any real payload is stored.
 - **Recommended option:** Immutable template key/version and approved locale/context allowlist; do not persist rendered bodies by default.
-- **Evidence/approval:** Product/content and Localization sign-off; Legal/Privacy/Security review of regulated/PII content; rendering and missing-template tests.
+- **Evidence/approval:** Product/content and Localization sign-off; separate Legal review of applicable content requirements, Privacy/Data Protection review of PII fields, and Security review of controls; rendering and missing-template tests.
 - **Earliest resolution:** Before each template/channel enters Phase E; no production content before approval.
 
 ## 5. Minimum decisions to start Phase A
 
 Phase A means implementing the DB contract/migration, not merely reviewing its design. It is not ready until the following evidence exists:
 
-1. **DR-A01:** Actual PostgreSQL production target/capability evidence from DBA/Platform. PostgreSQL 17 test image alone is insufficient.
-2. **DR-A02:** Recipient reference and field classification; separate Privacy/Data Protection and Legal decisions on lifecycle/deletion; separate Security review; Product missing-recipient decision; and DBA/Platform technical review of FK/nullability behavior.
+1. **DR-A01:** Actual PostgreSQL production target/capability evidence from DBA/Platform and separate SRE/Operations confirmation that the target matches the intended deployment. PostgreSQL 17 test image alone is insufficient.
+2. **DR-A02:** Recipient reference and field classification; separate Privacy/Data Protection and Legal decisions on lifecycle/deletion; separate Security review; Product/Operations missing-recipient decision; DBA/Platform technical review of FK/nullability behavior; and a PostgreSQL constraint/deletion test plan, with test results at the applicable acceptance gate.
 3. **DR-A03:** Separate Legal and Privacy/Data Protection decisions; applicable Finance/Accounting, Security, and Audit-Control Owner decisions; SRE/Operations cleanup/hold/restore runbook approval; DBA/Platform feasibility; retention, dedupe, legal-hold, backup/replica/restore, and deletion evidence. No period may be invented by implementation.
-4. **DR-A04:** DDL/ERD, indexes, constraints, attempts history, deterministic lock behavior, and delivery cardinality reviewed by Backend/DBA/Privacy/Product as applicable.
+4. **DR-A04:** DDL/ERD, indexes, constraints, attempts history, deterministic lock behavior, and delivery cardinality reviewed by Backend Architect and DBA/Platform, with separate Security and Privacy/Data Protection reviews and Product/Operations DR-C06 decision as applicable.
 5. **DR-A05 entry:** Proposed additive SQL/DDL, guarded rollback design, current transaction-mode compatibility, and rollback/recovery runbook approved by DBA/Platform and SRE/Operations, with Backend Architect review. Record DR-A05 approval for entry only after that evidence is supplied. Apply/down/rollback-guard tests are Phase A exit acceptance evidence after authorized implementation, not entry requirements. Separate execution authorization is still required.
-6. **DR-B02:** Payload schema/version and field allowlist, with separate Product, Security, Privacy/Data Protection, and Legal decisions, because `jsonb` storage and retention depend on the data that may enter it.
-7. **DR-C06 scope condition:** Either approve endpoint-level Push schema before A, or explicitly exclude Push from the initial schema/scope and use the logical user/channel cardinality. Full Push implementation can remain deferred.
+6. **DR-B02:** Payload schema/version and field allowlist, with separate Product/Operations, Security, Privacy/Data Protection, and Legal decisions, because `jsonb` storage and retention depend on the data that may enter it. Finance/fiscal/audit approvals are additionally required if those data classes enter scope.
+7. **DR-C06 scope condition:** Product/Operations must explicitly approve or reject excluding Push from the initial scope; DBA/Platform must review the proposed logical user/channel cardinality. Endpoint-level Push schema is not required if the deferral is approved. Full Push implementation can remain deferred.
 8. Resolve the relevant PII ADR gates before any checkout/order/address/financial/audit notification data is stored. All five PII ADRs currently remain Pending.
 
 Until these are met, only read-only design/review and evidence collection are safe; this triage does not authorize migration or code.
@@ -275,7 +275,7 @@ DR-C01–C04 may remain Pending for an outbox-only B if there are no provider ca
 ## 8. Fastest safe route
 
 1. Run the external approvals for A01/A02/A03 in parallel; do not wait for provider selection to settle unrelated database facts.
-2. In parallel, let the Backend Architect prepare the A04/A05 DDL and migration proposal without applying it, and resolve DR-B02 payload classification with Privacy/Security.
+2. In parallel, let the Backend Architect prepare the A04/A05 DDL and migration proposal without applying it, and resolve DR-B02 payload classification through separate Security, Privacy/Data Protection, and Legal reviews.
 3. Explicitly defer Push endpoint storage for the initial scope unless Product/provider demonstrates it is required. This avoids making all non-Push work depend on a device-token schema; DR-C06 remains Pending until formally resolved.
 4. Resolve internal DR-B03/B04 and the abstract DR-C05 interface design while approvals are collected; do not change their register status without the named owner recording evidence.
 5. Only after all Phase A gates are closed and a separate authorized implementation task is issued, implement/test the additive DB contract in an isolated PostgreSQL environment. Then begin B as outbox-only: no provider calls, contact resolution, preference-policy guesses, or production activation.

@@ -11,7 +11,7 @@ import { CreateWarehouseDto, InventoryListQueryDto, UpdateWarehouseDto } from '.
 
 type WarehouseRow = {
   id: string; seller_id: string; name: string; address: string;
-  latitude: number | string; longitude: number | string; is_active: boolean; priority: number;
+  latitude: number | string; longitude: number | string; is_active: boolean; is_primary: boolean; priority: number;
   created_at: Date; updated_at: Date;
 };
 type InventoryRow = {
@@ -22,7 +22,7 @@ type BalanceRow = { id: string; on_hand_quantity: number };
 type VariantLockRow = { id: string; product_id: string; stock: number; inventory_source: 'legacy' | 'warehouse' };
 
 const WAREHOUSE_SELECT = `SELECT w."id", w."seller_id", w."name", w."address", w."latitude", w."longitude",
-  w."is_active", w."priority", w."created_at", w."updated_at" FROM "warehouses" w`;
+  w."is_active", w."is_primary", w."priority", w."created_at", w."updated_at" FROM "warehouses" w`;
 
 @Injectable()
 export class InventoryService {
@@ -38,7 +38,7 @@ export class InventoryService {
     return this.dataSource.transaction(async (manager) => {
       const seller = await this.getSeller(manager, userId);
       const rows = await manager.query(`INSERT INTO "warehouses" ("seller_id","name","address","latitude","longitude")
-        VALUES ($1,$2,$3,$4,$5) RETURNING "id","seller_id","name","address","latitude","longitude","is_active","priority","created_at","updated_at"`,
+        VALUES ($1,$2,$3,$4,$5) RETURNING "id","seller_id","name","address","latitude","longitude","is_active","is_primary","priority","created_at","updated_at"`,
         [seller.id, dto.name.trim(), dto.address.trim(), dto.latitude, dto.longitude]) as WarehouseRow[];
       return this.toWarehouse(rows[0]);
     });
@@ -84,7 +84,7 @@ export class InventoryService {
       values.push(warehouseId, seller.id);
       const rows = await manager.query(`UPDATE "warehouses" SET ${fields.join(', ')}, "updated_at"=now()
         WHERE "id"=$${values.length - 1} AND "seller_id"=$${values.length}
-        RETURNING "id","seller_id","name","address","latitude","longitude","is_active","priority","created_at","updated_at"`, values) as WarehouseRow[];
+        RETURNING "id","seller_id","name","address","latitude","longitude","is_active","is_primary","priority","created_at","updated_at"`, values) as WarehouseRow[];
       return this.toWarehouse(rows[0]);
     });
   }
@@ -118,16 +118,53 @@ export class InventoryService {
     return { data: rows.map((row) => this.toWarehouse(row)), page, limit, total: Number(countRows[0]?.count ?? 0) };
   }
 
-  async adminUpdateWarehouse(warehouseId: string, input: { isActive?: boolean; priority?: number }) {
+  async adminUpdateWarehouse(warehouseId: string, input: { isActive?: boolean; isPrimary?: boolean; priority?: number }) {
     return this.dataSource.transaction(async (manager) => {
       const discovery = await manager.query('SELECT seller_id FROM warehouses WHERE id=$1', [warehouseId]) as Array<{ seller_id: string }>;
       if (!discovery[0]) throw new NotFoundException('Ombor topilmadi');
-      const current = await this.lockWarehouse(manager, warehouseId, discovery[0].seller_id);
+      const sellerRows = await manager.query(
+        'SELECT "id" FROM "seller_profiles" WHERE "id"=$1 FOR UPDATE',
+        [discovery[0].seller_id],
+      ) as Array<{ id: string }>;
+      if (!sellerRows[0]) throw new NotFoundException('Seller profili topilmadi');
+
+      // SellerProfile (class 4) precedes Warehouse (class 6); sorted IDs make
+      // a primary change deterministic without serializing other sellers.
+      const lockedWarehouses = await manager.query(
+        `${WAREHOUSE_SELECT} WHERE w."seller_id"=$1 ORDER BY w."id" FOR UPDATE OF w`,
+        [discovery[0].seller_id],
+      ) as WarehouseRow[];
+      const current = lockedWarehouses.find((row) => row.id === warehouseId);
       if (!current) throw new NotFoundException('Ombor topilmadi');
-      const rows = await manager.query(`UPDATE "warehouses" SET
-        "is_active"=COALESCE($2,"is_active"), "priority"=COALESCE($3,"priority"), "updated_at"=now()
-        WHERE "id"=$1 RETURNING "id","seller_id","name","address","latitude","longitude","is_active","priority","created_at","updated_at"`,
-        [warehouseId, input.isActive ?? null, input.priority ?? null]) as WarehouseRow[];
+      if (input.isPrimary !== true && input.isActive === true && current.is_primary &&
+        lockedWarehouses.some((row) => row.id !== warehouseId && row.is_primary && row.is_active)) {
+        throw new ConflictException(
+          'Boshqa faol primary ombor mavjud; almashtirish uchun primary tanlovini aniq yuboring',
+        );
+      }
+
+      if (input.isPrimary === true) {
+        // Release the old unique-index entry before assigning the new one.
+        for (const previous of lockedWarehouses) {
+          if (previous.id === warehouseId || !previous.is_primary) continue;
+          await manager.query(
+            'UPDATE "warehouses" SET "is_primary"=false,"updated_at"=now() WHERE "id"=$1',
+            [previous.id],
+          );
+        }
+      }
+      await manager.query(`UPDATE "warehouses" SET
+        "is_active"=COALESCE($2,"is_active"), "is_primary"=COALESCE($3,"is_primary"),
+        "priority"=COALESCE($4,"priority"), "updated_at"=now()
+        WHERE "id"=$1`,
+        [warehouseId, input.isActive ?? null, input.isPrimary ?? null, input.priority ?? null]);
+      // PostgreSQL UPDATE results are shaped as [rows, rowCount] by TypeORM;
+      // re-read the already locked row to return a stable Warehouse shape.
+      const rows = await manager.query(
+        `${WAREHOUSE_SELECT} WHERE w."id"=$1`,
+        [warehouseId],
+      ) as WarehouseRow[];
+      if (!rows[0]) throw new NotFoundException('Ombor topilmadi');
       return this.toWarehouse(rows[0]);
     });
   }
@@ -335,16 +372,31 @@ export class InventoryService {
 
   async previewLegacyStock(userId: string, warehouseId?: string) {
     const seller = await this.getSeller(this.dataSource.manager, userId);
-    if (warehouseId) {
-      const owned = await this.dataSource.query('SELECT "id" FROM "warehouses" WHERE "id"=$1 AND "seller_id"=$2 AND "is_active"=true', [warehouseId, seller.id]) as Array<{ id: string }>;
-      if (!owned.length) throw new NotFoundException('Ombor topilmadi');
+    if (warehouseId !== undefined) {
+      this.assertUuid(warehouseId);
+      warehouseId = this.canonicalUuid(warehouseId);
+    }
+    const primaryRows = await this.dataSource.query(
+      `SELECT "id","is_active","is_primary" FROM "warehouses"
+       WHERE "seller_id"=$1 AND ($2::uuid IS NULL OR "id"=$2)
+       ORDER BY "id"`,
+      [seller.id, warehouseId ?? null],
+    ) as Array<{ id: string; is_active: boolean; is_primary: boolean }>;
+    if (warehouseId && !primaryRows.length) throw new NotFoundException('Ombor topilmadi');
+    const activePrimaries = primaryRows.filter((row) => row.is_active && row.is_primary);
+    if (activePrimaries.length !== 1) {
+      throw new ConflictException('Legacy stock uchun yagona faol primary Warehouse talab qilinadi');
+    }
+    const primaryWarehouseId = activePrimaries[0].id;
+    if (warehouseId && primaryWarehouseId !== warehouseId) {
+      throw new ConflictException('Legacy stock preview faqat faol primary Warehouse uchun mavjud');
     }
     const rows = await this.dataSource.query(`SELECT v."id" AS "variantId",p."id" AS "productId",p."name" AS "productName",
       v."name" AS "variantName",v."stock" AS "legacyStock",v."inventory_source" AS "inventorySource"
       FROM "product_variants" v JOIN "products" p ON p."id"=v."product_id"
       WHERE p."seller_id"=$1 AND v."inventory_source"='legacy'
       ORDER BY p."id",v."id"`, [seller.id]);
-    return { warehouseId: warehouseId ?? null, variants: rows };
+    return { warehouseId: primaryWarehouseId, variants: rows };
   }
 
   async migrateLegacyStock(userId: string, warehouseId: string, variants: Array<{ variantId: string; legacyStock: number }>) {
@@ -360,8 +412,8 @@ export class InventoryService {
     });
     warehouseId = this.canonicalUuid(warehouseId);
     const variantIds = confirmations.map((variant) => variant.variantId);
-    if (!variantIds.length || variantIds.length > 1000 || new Set(variantIds).size !== variantIds.length) {
-      throw new ConflictException('Variant ro‘yxati bo‘sh, takrorlangan yoki limitdan oshgan');
+    if (variantIds.length > 1000 || new Set(variantIds).size !== variantIds.length) {
+      throw new ConflictException('Variant ro‘yxati takrorlangan yoki limitdan oshgan');
     }
     const confirmationById = new Map(confirmations.map((variant) => [variant.variantId, variant.legacyStock]));
     return this.dataSource.transaction(async (manager) => {
@@ -373,7 +425,9 @@ export class InventoryService {
       const seller = await this.getSeller(manager, userId, true);
       const warehouse = await this.lockWarehouse(manager, warehouseId, seller.id);
       if (!warehouse) throw new NotFoundException('Ombor topilmadi');
-      if (!warehouse.is_active) throw new ConflictException('Faol bo‘lmagan omborga eski qoldiqni ko‘chirib bo‘lmaydi');
+      if (!warehouse.is_active || !warehouse.is_primary) {
+        throw new ConflictException('Eski qoldiq faqat faol primary Warehouse’ga ko‘chiriladi');
+      }
       const ids = [...variantIds].sort();
       const categories = await manager.query(
         `SELECT DISTINCT p.category_id FROM products p JOIN product_variants v ON v.product_id=p.id
@@ -398,6 +452,9 @@ export class InventoryService {
       const variantById = new Map(variantRows.map((variant) => [variant.id, variant]));
       if (ids.some((id) => !variantById.has(id))) throw new NotFoundException('Variant topilmadi');
       const requestedIds = new Set(ids);
+      if (seller.inventoryCutoverCompleted && variantRows.some((variant) => variant.inventory_source === 'legacy')) {
+        throw new ConflictException('Cutover tugagan sellerda legacy Variant qolgan; qo‘lda tekshiruv talab qilinadi');
+      }
       if (variantRows.some((variant) => variant.inventory_source === 'legacy' && !requestedIds.has(variant.id))) {
         throw new ConflictException('Legacy stock variantlar ro‘yxati preview’dan keyin o‘zgargan; qayta preview qiling');
       }
@@ -490,7 +547,13 @@ export class InventoryService {
         await manager.query('UPDATE "product_variants" SET "inventory_source"=\'warehouse\',"updated_at"=now() WHERE "id"=$1 AND "inventory_source"=\'legacy\'', [variant.id]);
         migrated.push({ variantId: variant.id, openingQuantity: openingStock });
       }
-      return { warehouseId, migratedCount: migrated.length, variants: migrated };
+      // This flag commits atomically with opening movements and source flips.
+      // The all-legacy-variants check above prevents partial cutover.
+      await manager.query(
+        'UPDATE "seller_profiles" SET "inventory_cutover_completed"=true,"updated_at"=now() WHERE "id"=$1 AND "inventory_cutover_completed"=false',
+        [seller.id],
+      );
+      return { warehouseId, migratedCount: migrated.length, cutoverCompleted: true, variants: migrated };
     });
   }
 
@@ -683,7 +746,7 @@ export class InventoryService {
   }
 
   private toWarehouse(row: WarehouseRow) {
-    return { id: row.id, sellerId: row.seller_id, name: row.name, address: row.address, latitude: Number(row.latitude), longitude: Number(row.longitude), isActive: row.is_active, priority: row.priority, createdAt: row.created_at, updatedAt: row.updated_at };
+    return { id: row.id, sellerId: row.seller_id, name: row.name, address: row.address, latitude: Number(row.latitude), longitude: Number(row.longitude), isActive: row.is_active, isPrimary: row.is_primary, priority: row.priority, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   private operationReference(kind: 'adjustment' | 'transfer', values: unknown[]): string {
