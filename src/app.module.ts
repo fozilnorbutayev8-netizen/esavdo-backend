@@ -18,6 +18,7 @@ import { StorageModule } from './modules/storage/storage.module.js';
 import { CartModule } from './modules/cart/cart.module.js';
 import { InventoryModule } from './modules/inventory/inventory.module.js';
 import { CheckoutQuoteEvidenceModule } from './modules/checkout/checkout-quote-evidence.module.js';
+import { OrdersModule } from './modules/orders/orders.module.js';
 
 @Module({
   imports: [
@@ -53,6 +54,7 @@ import { CheckoutQuoteEvidenceModule } from './modules/checkout/checkout-quote-e
     CartModule,
     InventoryModule,
     CheckoutQuoteEvidenceModule,
+    OrdersModule,
   ],
   controllers: [AppController],
   providers: [AppService],
