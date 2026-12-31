@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { SellerAccountStatus, SellerApprovalStatus } from '../modules/sellers/seller-profile.entity.js';
 import { ProductStatus } from './product.entity.js';
 import { ProductRevisionStatus } from './product-revision.entity.js';
+import type { ProductRevisionSnapshot } from './product-revision.entity.js';
 import { ProductRevisionsService } from './product-revisions.service.js';
 
 const product = {
@@ -15,7 +16,7 @@ const variant = {
   stock: 4, sellerWarehouseCode: null, manufacturerBarcode: null,
   isDefault: true, isArchived: false,
 };
-const snapshot = {
+const snapshot: ProductRevisionSnapshot = {
   name: 'New name', description: 'Old description', categoryId: 'category-1',
   variants: [variant], attributes: [],
 };
@@ -27,7 +28,7 @@ function fixture(options: {
   variantLimit?: number;
   variantLimitUnlimited?: boolean;
   existingVariants?: Array<{ id: string; sku: string; name?: string; priceUzs?: number; stock?: number; isDefault?: boolean; is_archived?: boolean; manufacturerBarcode?: string | null }>;
-  stagedSnapshot?: typeof snapshot;
+  stagedSnapshot?: ProductRevisionSnapshot;
   sellerBlocked?: boolean;
   productStatus?: ProductStatus;
   warehouseStock?: unknown;
@@ -145,17 +146,17 @@ describe('ProductRevisionsService', () => {
     const f = fixture({ existingVariants: [{ id: variant.id, sku: variant.sku, manufacturerBarcode: '4601234567890' }] });
     const input = { id: variant.id, name: 'Renamed', isDefault: true, isArchived: false };
     const preserved = await f.service.create('seller-user-1', product.id, { variants: [input] });
-    expect(preserved.snapshot.variants[0]?.manufacturerBarcode).toBe('4601234567890');
+    expect(preserved).toMatchObject({ snapshot: { variants: [{ manufacturerBarcode: '4601234567890' }] } });
     const cleared = await f.service.create('seller-user-1', product.id, {
       variants: [{ ...input, manufacturerBarcode: null }],
     });
-    expect(cleared.snapshot.variants[0]?.manufacturerBarcode).toBeNull();
+    expect(cleared).toMatchObject({ snapshot: { variants: [{ manufacturerBarcode: null }] } });
   });
 
   it('keeps warehouse stock above int32 exact in revision snapshots', async () => {
     const f = fixture({ warehouseStock: '3000000000' });
     const result = await f.service.create('seller-user-1', product.id, { name: 'Renamed' });
-    expect(result.snapshot.variants[0]?.stock).toBe(3_000_000_000);
+    expect(result).toMatchObject({ snapshot: { variants: [{ stock: 3_000_000_000 }] } });
     const aggregateQueries = f.calls.filter(({ sql }) => sql.includes('SUM(wi.on_hand_quantity'));
     expect(aggregateQueries.length).toBeGreaterThan(0);
     expect(aggregateQueries.every(({ sql }) => sql.includes('wi.on_hand_quantity::numeric') && !sql.includes('::integer'))).toBe(true);
