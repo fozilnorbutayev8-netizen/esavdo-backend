@@ -17,6 +17,7 @@ import { SellersModule } from './modules/sellers/sellers.module.js';
 import { StorageModule } from './modules/storage/storage.module.js';
 import { CartModule } from './modules/cart/cart.module.js';
 import { InventoryModule } from './modules/inventory/inventory.module.js';
+import { CheckoutOrchestrationModule } from './modules/checkout/checkout-orchestration.module.js';
 import { CheckoutQuoteEvidenceModule } from './modules/checkout/checkout-quote-evidence.module.js';
 import { PaymentFoundationModule } from './modules/payments/payment-foundation.module.js';
 import { OutboxModule } from './modules/outbox/outbox.module.js';
@@ -56,6 +57,7 @@ import { OrdersModule } from './modules/orders/orders.module.js';
     CartModule,
     InventoryModule,
     CheckoutQuoteEvidenceModule,
+    CheckoutOrchestrationModule,
     OrdersModule,
     PaymentFoundationModule,
     OutboxModule,
