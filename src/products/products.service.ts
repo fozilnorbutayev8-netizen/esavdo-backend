@@ -115,7 +115,7 @@ export class ProductsService {
       if (variant.isArchived) return { success: true };
       if (variant.isDefault) {
         const realVariantCount = await variants.count({
-          where: { product: { id: productId }, isDefault: false },
+          where: { product: { id: productId }, isDefault: false, isArchived: false },
         });
         if (realVariantCount === 0) throw new ConflictException('Haqiqiy variant qo‘shilgandan keyin standart variantni arxivlash mumkin');
       }

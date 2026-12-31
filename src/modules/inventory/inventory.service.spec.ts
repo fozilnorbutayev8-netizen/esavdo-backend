@@ -7,6 +7,18 @@ const warehouseB = '123e4567-e89b-42d3-a456-426614174001';
 const variantId = '123e4567-e89b-42d3-a456-426614174002';
 const productId = '123e4567-e89b-42d3-a456-426614174003';
 
+function inventoryQueries(handler: (sql: string, params: unknown[]) => Promise<unknown[]>) {
+  return vi.fn(async (sql: string, params: unknown[] = []) => {
+    if (sql.includes('SELECT p.id AS product_id')) return [{ product_id: productId, category_id: 'category-1', seller_id: 'seller-1' }];
+    if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: 'category-1' }];
+    if (sql.includes('SELECT id, parent_id, is_active FROM categories')) return [{ id: 'category-1', parent_id: null, is_active: true }];
+    if (sql.includes('SELECT id,category_id,seller_id FROM products')) return [{ id: productId, category_id: 'category-1', seller_id: 'seller-1' }];
+    if (sql.includes('SELECT id FROM seller_profiles WHERE user_id=')) return [{ id: 'seller-1' }];
+    if (sql.includes('SELECT DISTINCT p.category_id FROM products')) return [{ category_id: 'category-1' }];
+    return handler(sql, params);
+  });
+}
+
 describe('InventoryService', () => {
   it('calculates Haversine distance and returns zero for identical coordinates', () => {
     expect(haversineKm(41.3111, 69.2797, 41.3111, 69.2797)).toBe(0);
@@ -79,7 +91,7 @@ describe('InventoryService', () => {
     let opening: { warehouse_id: string; variant_id: string; quantity_delta: number; quantity_before: number; quantity_after: number; movement_type: string; source_reference: string; idempotency_key: string } | undefined;
     let onHand = 0;
     const warehouse = { id: warehouseA, seller_id: 'seller-1', name: 'Main', address: 'Address', latitude: '41', longitude: '69', is_active: true, priority: 100, created_at: new Date(), updated_at: new Date() };
-    const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+    const query = inventoryQueries(async (sql: string, params: unknown[]) => {
       if (sql.includes('FROM "warehouses" w')) return [warehouse];
       if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
       if (sql.includes('SELECT v."id", v."product_id", v."stock", v."inventory_source"')) return [{ id: variant.id, product_id: variant.product_id, stock: variant.stock, inventory_source: variant.inventory_source }];
@@ -100,7 +112,7 @@ describe('InventoryService', () => {
     });
     const manager = {
       query,
-      getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue({ id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
+      getRepository: vi.fn(() => ({ findOneBy: vi.fn().mockResolvedValue({ id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
     };
     const dataSource = { manager, transaction: vi.fn(async (callback: (value: typeof manager) => unknown) => callback(manager)) };
     const service = new InventoryService(dataSource as never);
@@ -157,7 +169,7 @@ describe('InventoryService', () => {
       [warehouseA, { id: warehouseA, seller_id: 'seller-1', name: 'A', address: 'A', latitude: '41', longitude: '69', is_active: true, priority: 1, created_at: new Date(), updated_at: new Date() }],
       [warehouseB, { id: warehouseB, seller_id: 'seller-1', name: 'B', address: 'B', latitude: '42', longitude: '70', is_active: true, priority: 2, created_at: new Date(), updated_at: new Date() }],
     ]);
-    const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+    const query = inventoryQueries(async (sql: string, params: unknown[]) => {
       if (sql.includes('FROM "warehouses" w')) return [warehouseRows.get(String(params[0]))].filter(Boolean);
       if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: 'p' }];
       if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 0, inventory_source: 'warehouse' }];
@@ -170,7 +182,7 @@ describe('InventoryService', () => {
     });
     const manager = {
       query,
-      getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue({ userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
+      getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue({ id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
     };
     const transaction = vi.fn(async (callback: (value: typeof manager) => unknown) => callback(manager));
     const service = new InventoryService({ manager, query, transaction } as never);
@@ -261,7 +273,12 @@ describe('InventoryService', () => {
       .update(JSON.stringify([warehouseA, variantId, 3, 'received stock'])).digest('hex');
     let insertAttempts = 0;
     let ledgerRowsCreated = 0;
-    const managerQuery = vi.fn(async (sql: string) => {
+    const managerQuery = inventoryQueries(async (sql: string) => {
+      if (sql.includes('SELECT 1 FROM "inventory_movements"')) return ledgerRowsCreated ? [{ found: 1 }] : [];
+      if (sql.includes('SELECT "id","warehouse_id","variant_id","movement_type"')) return [{
+        id: 'movement-1', warehouse_id: warehouseA, variant_id: variantId,
+        movement_type: 'manual_adjustment_in', quantity_delta: 3, quantity_after: 8, source_reference: sourceReference,
+      }];
       if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true }];
       if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
       if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' }];
@@ -296,19 +313,19 @@ describe('InventoryService', () => {
       variantId: variantId.toUpperCase(), quantityDelta: 3, reason: 'received stock', idempotencyKey: 'adjust-replay-001',
     })).resolves.toMatchObject({ replayed: true, warehouseId: warehouseA, variantId });
 
-    expect(insertAttempts).toBe(2);
+    expect(insertAttempts).toBe(1);
     expect(ledgerRowsCreated).toBe(1);
-    expect(dataSourceQuery).toHaveBeenCalledOnce();
+    expect(dataSourceQuery).not.toHaveBeenCalled();
   });
 
-  it('resolves transfer replay through the transaction manager, not DataSource.query', async () => {
+  it('replays a completed transfer after warehouse deactivation using the transaction manager', async () => {
     const sourceReference = 'transfer:' + createHash('sha256')
       .update(JSON.stringify([warehouseA, warehouseB, variantId, 2, 'transfer replay'])).digest('hex');
     const transferId = '123e4567-e89b-42d3-a456-426614174004';
-    const managerQuery = vi.fn(async (sql: string, params: unknown[] = []) => {
+    const managerQuery = inventoryQueries(async (sql: string, params: unknown[]) => {
       if (sql.includes('FROM "warehouses" w')) {
         const id = String(params[0]);
-        return [{ id, seller_id: 'seller-1', name: id, address: id, latitude: '41', longitude: '69', is_active: true, priority: 1, created_at: new Date(), updated_at: new Date() }];
+        return [{ id, seller_id: 'seller-1', name: id, address: id, latitude: '41', longitude: '69', is_active: false, priority: 1, created_at: new Date(), updated_at: new Date() }];
       }
       if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
       if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 0, inventory_source: 'warehouse' }];
@@ -341,7 +358,7 @@ describe('InventoryService', () => {
   });
 
   it('applies manual stock changes with a required reason and ledger row in one transaction', async () => {
-    const query = vi.fn(async (sql: string) => {
+    const query = inventoryQueries(async (sql: string) => {
       if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', name: 'Main', address: 'Address', latitude: '41', longitude: '69', is_active: true, priority: 100, created_at: new Date(), updated_at: new Date() }];
       if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
       if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' }];
@@ -365,7 +382,7 @@ describe('InventoryService', () => {
   });
 
   it('does not decrement a balance or write a movement when an adjustment would make stock negative', async () => {
-    const query = vi.fn(async (sql: string) => {
+    const query = inventoryQueries(async (sql: string) => {
       if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true }];
       if (sql.includes('SELECT p."id" FROM "products"')) return [{ id: productId }];
       if (sql.includes('SELECT "id","product_id","stock","inventory_source" FROM "product_variants"')) return [{ id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' }];

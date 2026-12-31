@@ -304,9 +304,6 @@ export class InventoryService {
           if (warehouse) warehouses.push(warehouse);
         }
         if (warehouses.length !== 2) throw new NotFoundException('Ombor topilmadi');
-        if (warehouses.some((warehouse) => !warehouse.is_active)) throw new ConflictException('Transfer uchun ikkala ombor ham faol bo‘lishi kerak');
-        const variant = await this.lockSellerVariant(manager, variantId, seller.id);
-        if (!variant) throw new NotFoundException('Variant topilmadi');
         const existing = await manager.query(
           'SELECT 1 FROM "inventory_movements" WHERE "idempotency_key" IN ($1, $2) LIMIT 1',
           [`transfer-out:${dto.idempotencyKey}`, `transfer-in:${dto.idempotencyKey}`],
@@ -314,6 +311,9 @@ export class InventoryService {
         if (existing.length) {
           return this.resolveTransfer(dto.idempotencyKey, sourceRef, manager);
         }
+        if (warehouses.some((warehouse) => !warehouse.is_active)) throw new ConflictException('Transfer uchun ikkala ombor ham faol bo‘lishi kerak');
+        const variant = await this.lockSellerVariant(manager, variantId, seller.id);
+        if (!variant) throw new NotFoundException('Variant topilmadi');
         this.requireWarehouseInventoryMode(variant);
         for (const id of warehouseIds) await manager.query('INSERT INTO "warehouse_inventories" ("warehouse_id","variant_id","on_hand_quantity") VALUES ($1,$2,0) ON CONFLICT ("warehouse_id","variant_id") DO NOTHING', [id, variantId]);
         const balances = await manager.query('SELECT "id","warehouse_id","on_hand_quantity" FROM "warehouse_inventories" WHERE "warehouse_id"=ANY($1::uuid[]) AND "variant_id"=$2 ORDER BY "warehouse_id" FOR UPDATE', [warehouseIds, variantId]) as Array<BalanceRow & { warehouse_id: string }>;

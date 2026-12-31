@@ -45,12 +45,30 @@ function setup(options: { stock?: number; productStatus?: string; sellerStatus?:
       const id = carts.get(String(params[0]));
       return id ? [{ id }] : [];
     }
+    if (sql.includes('AS variant_id') && sql.includes('FROM "product_variants" variant')) {
+      if (variantMissing) return [];
+      const row = variantFor(String(params[0]));
+      return [{ variant_id: row.id, product_id: row.product_id, seller_id: 'seller-1', category_id: row.category_id }];
+    }
+    if (sql.includes('FROM "seller_profiles"') && sql.includes('FOR UPDATE')) return [{ id: 'seller-1' }];
+    if (sql.includes('WITH RECURSIVE category_chain')) return (params[0] as string[]).map((id) => ({ id }));
+    if (sql.includes('SELECT id, parent_id, is_active FROM categories')) {
+      return (params[0] as string[]).map((id) => ({ id, parent_id: null, is_active: options.categoryActive ?? true }));
+    }
+    if (sql.includes('FROM "products" WHERE "id"=$1 FOR UPDATE')) {
+      const id = String(params[0]);
+      return [{ id, seller_id: 'seller-1', category_id: `category-${id.replace('product-', '')}` }];
+    }
+    if (sql.includes('FROM "product_variants" WHERE "id"=$1 AND "product_id"=$2 FOR UPDATE')) {
+      return variantMissing ? [] : [{ id: params[0] }];
+    }
     if (sql.includes('FROM "product_variants" variant')) {
       if (variantMissing) return [];
       return [variantFor(String(params[0]))];
     }
     if (sql.includes('FROM "cart_items"') && sql.includes('FOR UPDATE')) {
       const cartId = String(params[0]);
+      if (params.length === 1) return [...items.values()].filter((item) => item.userId === cartId).map(({ id }) => ({ id }));
       const variantId = String(params[1]);
       const row = [...items.values()].find((item) => item.userId === cartId && item.variantId === variantId);
       return row ? [{ id: row.id, quantity: row.quantity }] : [];
@@ -71,6 +89,11 @@ function setup(options: { stock?: number; productStatus?: string; sellerStatus?:
       return [];
     }
     if (sql.includes('DELETE FROM "cart_items"')) {
+      if (sql.includes('ANY($1::uuid[])')) {
+        const ids = new Set(params[0] as string[]);
+        for (const [key, row] of items) if (ids.has(row.id)) items.delete(key);
+        return [];
+      }
       const cartId = String(params[0]);
       if (params.length === 1) {
         for (const [key, row] of items) if (row.userId === cartId) items.delete(key);

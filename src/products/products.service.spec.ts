@@ -24,7 +24,10 @@ function fixture(options: { owner?: SellerProfile; product?: Product | null; fai
     priceUzs: 1000, stock: 2, isDefault: true, isArchived: false,
     sellerWarehouseCode: null, manufacturerBarcode: null,
   });
-  const sellerRepo = { findOne: vi.fn().mockResolvedValue(options.owner ?? seller) };
+  const sellerRepo = {
+    findOne: vi.fn().mockResolvedValue(options.owner ?? seller),
+    findOneBy: vi.fn().mockResolvedValue(options.owner ?? seller),
+  };
   const categoryRepo = { findOneBy: vi.fn().mockResolvedValue({ id: 'category-1', isActive: true }) };
   const productsRepo = {
     count: vi.fn().mockResolvedValue(0),
@@ -44,7 +47,19 @@ function fixture(options: { owner?: SellerProfile; product?: Product | null; fai
     update: vi.fn().mockResolvedValue({ affected: 1 }),
   };
   const manager = {
-    query: vi.fn().mockResolvedValue(options.hasPrimaryImage === false ? [] : [{ id: 'image-primary' }]),
+    query: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('SELECT id FROM seller_profiles')) return [{ id: (options.owner ?? seller).id }];
+      if (sql.includes('SELECT category_id, seller_id FROM products')) {
+        const product = options.product === undefined ? productValue : options.product;
+        return product ? [{ category_id: product.categoryId, seller_id: product.sellerId }] : [];
+      }
+      if (sql.includes('WITH RECURSIVE category_chain')) return (params[0] as string[]).map((id) => ({ id }));
+      if (sql.includes('SELECT id, parent_id, is_active FROM categories')) {
+        return (params[0] as string[]).map((id) => ({ id, parent_id: null, is_active: true }));
+      }
+      if (sql.includes('FROM product_images')) return options.hasPrimaryImage === false ? [] : [{ id: 'image-primary' }];
+      return [];
+    }),
     getRepository: vi.fn((entity) => entity === SellerProfile ? sellerRepo
       : entity === Category ? categoryRepo : entity === Product ? productsRepo : variantsRepo),
   } as unknown as EntityManager;
@@ -119,6 +134,9 @@ describe('ProductsService', () => {
     expect(g.variantsRepo.update).toHaveBeenCalledWith(
       { id: 'variant-1', product: { id: 'product-1' } }, { isArchived: true },
     );
+    expect(g.variantsRepo.count).toHaveBeenCalledWith({
+      where: { product: { id: 'product-1' }, isDefault: false, isArchived: false },
+    });
   });
 
   it('updates the seller warehouse code only through the owned product path', async () => {
