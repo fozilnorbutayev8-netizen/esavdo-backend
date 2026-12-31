@@ -16,6 +16,8 @@ import { CreateShipmentAllocation1796360000000 } from '../src/database/migration
 import { AddShipmentDelivery1796370000000 } from '../src/database/migrations/1796370000000-AddShipmentDelivery.js';
 import { CreateReturnRequests1796380000000 } from '../src/database/migrations/1796380000000-CreateReturnRequests.js';
 import { AddReturnHandling1796390000000 } from '../src/database/migrations/1796390000000-AddReturnHandling.js';
+import { AddReturnRefunds1796400000000 } from '../src/database/migrations/1796400000000-AddReturnRefunds.js';
+import { CreateReturnDisputes1796410000000 } from '../src/database/migrations/1796410000000-CreateReturnDisputes.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -33,12 +35,16 @@ import type { DeliveryEvidence } from '../src/modules/orders/shipment-delivery.s
 import { ReturnEligibilityPolicy, ReturnRequestService, UnconfiguredReturnEligibilityPolicy } from '../src/modules/orders/return-request.service.js';
 import type { ReturnPolicyDecision } from '../src/modules/orders/return-request.service.js';
 import { ReturnHandlingService } from '../src/modules/orders/return-handling.service.js';
+import { DisputeResolutionReader, ReturnDisputeService, UnconfiguredDisputeResolutionReader } from '../src/modules/orders/return-dispute.service.js';
+import type { DisputeResolution } from '../src/modules/orders/return-dispute.service.js';
 import { ReturnRestockService } from '../src/modules/inventory/return-restock.service.js';
 import { SellerPreparationPolicy, SellerPreparationSettingsService } from '../src/modules/orders/seller-preparation.policy.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
 import { PaymentWorkerStateService } from '../src/modules/payments/payment-worker-state.service.js';
 import { LateRefundService, RefundProviderRegistry } from '../src/modules/payments/late-refund.service.js';
+import { ReturnRefundPolicy, ReturnRefundService, UnconfiguredReturnRefundPolicy } from '../src/modules/payments/return-refund.service.js';
+import type { ReturnRefundInput, ReturnRefundQuote } from '../src/modules/payments/return-refund.service.js';
 import type { RefundProviderAdapter, RefundRequest, RefundResult } from '../src/modules/payments/late-refund.service.js';
 import { PaymentProviderRegistry, PaymentWorkerOptions } from '../src/modules/payments/payment-provider.js';
 import type { PaymentProviderAdapter, PaymentProviderRequest, PaymentProviderResult } from '../src/modules/payments/payment-provider.js';
@@ -94,6 +100,21 @@ class FixtureReturnPolicy extends ReturnEligibilityPolicy {
   evaluate(): ReturnPolicyDecision { return { decision: this.decision, version: 'fixture-v1' }; }
 }
 
+class FixtureReturnRefundPolicy extends ReturnRefundPolicy {
+  get configured() { return true; }
+  calculate(input: ReturnRefundInput): ReturnRefundQuote {
+    return { version: 'fixture-floor-final-v1', deliveryAmount: '0', taxAmount: '0', items: input.lines.map((l) => ({
+      orderItemId: l.orderItemId, amount: (l.quantity+l.priorQuantity===l.orderedQuantity
+        ? BigInt(l.netAmount)-BigInt(l.priorAmount) : BigInt(l.netAmount)*BigInt(l.quantity)/BigInt(l.orderedQuantity)).toString(),
+    })) };
+  }
+}
+
+class FixtureDisputeResolutions extends DisputeResolutionReader {
+  readonly records = new Map<string, DisputeResolution>();
+  async confirmed(_id: string, reference: string): Promise<DisputeResolution | null> { return this.records.get(reference) ?? null; }
+}
+
 describe('Payment worker', () => {
   let dataSource: DataSource;
   let scoped: DataSource;
@@ -145,6 +166,12 @@ describe('Payment worker', () => {
       await new AddReturnHandling1796390000000().up(runner);
       await new AddReturnHandling1796390000000().down(runner);
       await new AddReturnHandling1796390000000().up(runner);
+      await new AddReturnRefunds1796400000000().up(runner);
+      await new AddReturnRefunds1796400000000().down(runner);
+      await new AddReturnRefunds1796400000000().up(runner);
+      await new CreateReturnDisputes1796410000000().up(runner);
+      await new CreateReturnDisputes1796410000000().down(runner);
+      await new CreateReturnDisputes1796410000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -864,5 +891,107 @@ describe('Payment worker', () => {
     const [event] = await scoped.query("SELECT count(*) AS n FROM outbox_events WHERE idempotency_key=$1 AND event_type='return.refund_required'", ['return:refund-required:' + request.returnId]);
     expect(event.n).toBe('1');
     await expect(returns.open({ ...input, key: 'again', items: [{ orderItemId: item.id, quantity: 1 }] })).rejects.toThrow();
+  });
+  it('reserves multiple partial return refunds and resolves them after provider confirmation', async () => {
+    const order = await makeOrder();
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id,warehouse_id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    const [item] = await scoped.query('SELECT id,net_line_amount FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    await plans.pickup(shipment.id);
+    const evidence = new FixtureDeliveryEvidence();
+    evidence.proofs.set('partial-proof',{ shipmentId: shipment.id, reference: 'partial-proof', kind: 'buyer_confirmation' });
+    const outbox = new OutboxService(scoped);
+    await new ShipmentDeliveryService(scoped,new OrderProjectionService(),outbox,evidence,new FixtureCompletionClearance()).confirm(shipment.id,'partial-proof');
+    const returns = new ReturnRequestService(scoped,outbox,new FixtureReturnPolicy());
+    const handling = new ReturnHandlingService(scoped,outbox,new ReturnRestockService());
+    const input = { buyerId: order.buyer, parentId: order.parent, shipmentId: shipment.id, reason: 'Changed mind',
+      items: [{ orderItemId: item.id, quantity: 1 }] };
+    const first = await returns.open({ ...input, key: 'one' });
+    const second = await returns.open({ ...input, key: 'two' });
+    for (const [n,r] of [first,second].entries()) {
+      await handling.receive(r.returnId,order.sellerUser,'receive-' + n,shipment.warehouse_id);
+      await handling.inspect(r.returnId,order.sellerUser,'inspect-' + n,[{ orderItemId: item.id, sellable: 0, unsellable: 1, rejected: 0, condition: 'Accepted' }]);
+    }
+    expect(await new ReturnRefundService(scoped,outbox,new UnconfiguredReturnRefundPolicy()).runBatch('test')).toEqual({ claimed: 0, errors: 0 });
+    class ExcessRefundPolicy extends FixtureReturnRefundPolicy {
+      calculate(input: ReturnRefundInput): ReturnRefundQuote {
+        const quote = super.calculate(input);
+        quote.items[0].amount = '999999';
+        return quote;
+      }
+    }
+    expect(await new ReturnRefundService(scoped,outbox,new ExcessRefundPolicy()).runBatch('test',1)).toEqual({ claimed: 1, errors: 1 });
+    const [none] = await scoped.query('SELECT count(*) AS n FROM refunds WHERE seller_order_id=$1', [order.sellerOrder]);
+    expect(none.n).toBe('0');
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='return.refund_required' AND status='ready'", [order.parent]));
+    const jobs = await scoped.query("SELECT status,coalesce(next_retry_at,available_at)<=clock_timestamp() AS due FROM outbox_events WHERE aggregate_id=$1 AND event_type='return.refund_required' ORDER BY id", [order.parent]);
+    expect(jobs).toEqual([{ status: 'ready', due: true },{ status: 'ready', due: true }]);
+    const calculate = new ReturnRefundService(scoped,outbox,new FixtureReturnRefundPolicy());
+    expect(await calculate.runBatch('test')).toEqual({ claimed: 2, errors: 0 });
+    const [totals] = await scoped.query('SELECT count(*) AS n,sum(amount) AS amount FROM refunds WHERE seller_order_id=$1', [order.sellerOrder]);
+    expect(totals).toMatchObject({ n: '2', amount: item.net_line_amount });
+    const adapter = new FixtureRefundProvider();
+    const refunds = new LateRefundService(scoped,outbox,new RefundRegistry(adapter));
+    expect(await refunds.runBatch('test',2)).toEqual({ claimed: 2, errors: 0 });
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    expect(await refunds.runBatch('test',2)).toEqual({ claimed: 2, errors: 0 });
+    const rows = await scoped.query('SELECT status FROM return_requests WHERE id=ANY($1::uuid[])', [[first.returnId,second.returnId]]);
+    expect(rows).toEqual([{ status: 'resolved' },{ status: 'resolved' }]);
+    expect(await status(order.parent)).toMatchObject({ payment_status: 'partially_refunded' });
+    await expect(committed((m) => new AddReturnRefunds1796400000000().down(m.queryRunner!))).rejects.toThrow('Return refund history exists');
+  });
+  it('escalates seller and inspection disputes and keeps the hold until the refund succeeds', async () => {
+    const order = await makeOrder();
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const outbox = new OutboxService(scoped);
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),outbox,plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id,warehouse_id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    const [item] = await scoped.query('SELECT id FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    await plans.pickup(shipment.id);
+    const evidence = new FixtureDeliveryEvidence();
+    evidence.proofs.set('dispute-proof',{ shipmentId: shipment.id, reference: 'dispute-proof', kind: 'buyer_confirmation' });
+    await new ShipmentDeliveryService(scoped,new OrderProjectionService(),outbox,evidence,new FixtureCompletionClearance()).confirm(shipment.id,'dispute-proof');
+    const returns = new ReturnRequestService(scoped,outbox,new UnconfiguredReturnEligibilityPolicy());
+    const handling = new ReturnHandlingService(scoped,outbox,new ReturnRestockService());
+    const request = await returns.open({ buyerId: order.buyer, parentId: order.parent, shipmentId: shipment.id, key: 'open', reason: 'Return',
+      items: [{ orderItemId: item.id, quantity: 2 }] });
+    await handling.decide(request.returnId,order.sellerUser,'reject',false,'Inspection needed');
+    const admin = randomUUID();
+    await committed((m) => m.query('INSERT INTO users (id,phone,"isActive") VALUES ($1,$2,true)', [admin,'+99890' + randomInt(1_000_000,9_999_999)]));
+    const proofs = new FixtureDisputeResolutions();
+    const disputes = new ReturnDisputeService(scoped,outbox,proofs);
+    const first = await disputes.open(request.returnId,order.buyer,'open','Please review',['photo']);
+    await disputes.message(first.disputeId,order.sellerUser,'reply','Seller explanation');
+    await expect(disputes.escalate(first.disputeId,order.sellerUser,'wrong')).rejects.toThrow();
+    await disputes.escalate(first.disputeId,order.buyer,'escalate');
+    await expect(new ReturnDisputeService(scoped,outbox,new UnconfiguredDisputeResolutionReader()).resolve(first.disputeId,'decision-1','resolve')).rejects.toThrow();
+    proofs.records.set('decision-1',{ disputeId: first.disputeId, actorId: admin, reference: 'decision-1', outcome: 'reconsider', note: 'Receive for inspection' });
+    await disputes.resolve(first.disputeId,'decision-1','resolve');
+    await handling.receive(request.returnId,order.sellerUser,'receive',shipment.warehouse_id);
+    await handling.inspect(request.returnId,order.sellerUser,'inspect',[{ orderItemId: item.id, sellable: 0, unsellable: 1, rejected: 1, condition: 'Mixed' }]);
+    const second = await disputes.open(request.returnId,order.buyer,'open-2','Review inspection');
+    await disputes.escalate(second.disputeId,order.buyer,'escalate-2');
+    proofs.records.set('decision-2',{ disputeId: second.disputeId, actorId: admin, reference: 'decision-2', outcome: 'uphold', note: 'Inspection upheld' });
+    const result = await disputes.resolve(second.disputeId,'decision-2','resolve-2');
+    expect(await disputes.resolve(second.disputeId,'decision-2','resolve-2')).toEqual(result);
+    const [pending] = await scoped.query('SELECT status FROM return_requests WHERE id=$1', [request.returnId]);
+    expect(pending.status).toBe('inspection_review');
+    expect(await new ReturnRefundService(scoped,outbox,new FixtureReturnRefundPolicy()).runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    const refunds = new LateRefundService(scoped,outbox,new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [done] = await scoped.query('SELECT status FROM return_requests WHERE id=$1', [request.returnId]);
+    expect(done.status).toBe('resolved');
+    await expect(committed((m) => new CreateReturnDisputes1796410000000().down(m.queryRunner!))).rejects.toThrow('Dispute history exists');
   });
 });

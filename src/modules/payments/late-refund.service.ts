@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 import type { EntityManager } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
 import type { OutboxLease } from '../outbox/outbox.service.js';
+import { finishUpheldInspection } from '../orders/return-resolution.js';
 
 export type RefundRequest = {
   refundId: string; attemptId: string; paymentTransactionId: string; idempotencyKey: string;
@@ -35,6 +36,7 @@ export class UnconfiguredRefundProviderRegistry extends RefundProviderRegistry {
 type Allocation = { seller_order_id: string; seller_profile_id: string; total_amount: string; currency: string;
   items_amount: string; snapshot_items: string; item_count: string };
 type RefundRow = {
+  return_request_id: string | null;
   id: string; parent_order_id: string; amount: string; currency: string; payment_attempt_id: string;
   attempt_id: string; provider: string; provider_idempotency_key: string; provider_refund_id: string | null;
   attempt_status: string; provider_transaction_id: string | null; status: string;
@@ -145,7 +147,7 @@ export class LateRefundService {
         const key = reason + ':' + paymentId + ':' + a.seller_order_id;
         const [refund] = await m.query(`INSERT INTO refunds
           (parent_order_id,seller_order_id,seller_profile_id,payment_attempt_id,currency,amount,idempotency_key,reason)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (payment_attempt_id,seller_order_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (payment_attempt_id,seller_order_id) WHERE return_request_id IS NULL
           DO NOTHING RETURNING id`, [parentId,a.seller_order_id,a.seller_profile_id,paymentId,a.currency,a.total_amount,key,reason]
         ) as Array<{ id: string }>;
         if (!refund) return;
@@ -214,6 +216,13 @@ export class LateRefundService {
         await m.query("UPDATE refund_attempts SET status='succeeded',provider_refund_id=$2,updated_at=clock_timestamp() WHERE id=$1",
           [row.attempt_id,verified.providerRefundId]);
         await m.query("UPDATE refunds SET status='succeeded',updated_at=clock_timestamp() WHERE id=$1", [row.id]);
+        if (row.return_request_id) {
+          await m.query("UPDATE return_requests SET status='resolved' WHERE id=$1 AND status='refund_pending'", [row.return_request_id]);
+          await m.query("INSERT INTO return_refund_events (return_request_id,action) VALUES ($1,'succeeded') ON CONFLICT DO NOTHING", [row.return_request_id]);
+          await finishUpheldInspection(m,row.return_request_id);
+          await this.outbox.enqueue(m,{ eventType: 'return.refund_succeeded', aggregateType: 'parent_order', aggregateId: row.parent_order_id,
+            aggregateVersion: 1, idempotencyKey: 'return:refund-succeeded:' + row.return_request_id, payload: { referenceId: row.return_request_id } });
+        }
         const [totals] = await m.query(`SELECT p.amount,coalesce(sum(r.amount) FILTER (WHERE r.status='succeeded'),0) AS refunded
           FROM payment_attempts p LEFT JOIN refunds r ON r.payment_attempt_id=p.id WHERE p.id=$1 GROUP BY p.id`,
         [row.payment_attempt_id]) as Array<{ amount: string; refunded: string }>;

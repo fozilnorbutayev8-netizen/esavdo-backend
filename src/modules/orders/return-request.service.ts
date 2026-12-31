@@ -64,12 +64,14 @@ export class ReturnRequestService {
       const [time] = await m.query('SELECT clock_timestamp() AS at') as Array<{ at: Date }>;
       const rows = await m.query(`SELECT i.id AS order_item_id,h.quantity AS shipment_quantity,
         i.delivered_pending_completion_quantity+i.completed_quantity AS delivered_quantity,i.returned_quantity,i.return_policy_snapshot,
-        coalesce((SELECT sum(x.quantity) FROM return_request_items x JOIN return_requests r ON r.id=x.return_request_id
+        coalesce((SELECT sum(CASE WHEN r.status='resolved' THEN coalesce(y.sellable_quantity,0)+coalesce(y.unsellable_quantity,0) ELSE x.quantity END)
+          FROM return_request_items x JOIN return_requests r ON r.id=x.return_request_id
+          LEFT JOIN return_inspection_items y ON y.return_request_id=x.return_request_id AND y.order_item_id=x.order_item_id
           WHERE x.shipment_id=$1 AND x.order_item_id=i.id AND r.status<>'withdrawn'),0) AS active_shipment,
         coalesce((SELECT sum(x.quantity-coalesce(y.sellable_quantity,0)-coalesce(y.unsellable_quantity,0))
           FROM return_request_items x JOIN return_requests r ON r.id=x.return_request_id
           LEFT JOIN return_inspection_items y ON y.return_request_id=x.return_request_id AND y.order_item_id=x.order_item_id
-          WHERE x.order_item_id=i.id AND r.status<>'withdrawn'),0) AS active_item
+          WHERE x.order_item_id=i.id AND r.status NOT IN ('withdrawn','resolved')),0) AS active_item
         FROM shipment_items h JOIN order_items i ON i.id=h.order_item_id
         WHERE h.shipment_id=$1 AND i.id=ANY($2::uuid[]) ORDER BY i.id FOR UPDATE OF i`,
       [shipment,items.map((i) => i.orderItemId)]) as ItemRow[];
