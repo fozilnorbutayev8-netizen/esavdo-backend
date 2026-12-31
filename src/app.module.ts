@@ -27,6 +27,7 @@ import { SellerOrdersApiModule } from './modules/orders/seller-orders-api.module
 import { PaymentFoundationModule } from './modules/payments/payment-foundation.module.js';
 import { OutboxModule } from './modules/outbox/outbox.module.js';
 import { OrdersModule } from './modules/orders/orders.module.js';
+import { ReturnRequestsModule } from './modules/orders/return-requests.module.js';
 
 @Module({
   imports: [
@@ -66,6 +67,7 @@ import { OrdersModule } from './modules/orders/orders.module.js';
     CheckoutConsentApiModule,
     CheckoutOrchestrationModule,
     OrdersModule,
+    ReturnRequestsModule,
     PaymentFoundationModule,
     PaymentWorkerModule,
     PaymentLifecycleModule,

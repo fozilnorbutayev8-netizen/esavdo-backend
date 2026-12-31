@@ -14,6 +14,7 @@ import { CreateSellerDecisionAudit1796340000000 } from '../src/database/migratio
 import { CreateSellerPreparation1796350000000 } from '../src/database/migrations/1796350000000-CreateSellerPreparation.js';
 import { CreateShipmentAllocation1796360000000 } from '../src/database/migrations/1796360000000-CreateShipmentAllocation.js';
 import { AddShipmentDelivery1796370000000 } from '../src/database/migrations/1796370000000-AddShipmentDelivery.js';
+import { CreateReturnRequests1796380000000 } from '../src/database/migrations/1796380000000-CreateReturnRequests.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -28,6 +29,8 @@ import { ShipmentAllocationService } from '../src/modules/orders/shipment-alloca
 import { CompletionClearance, DeliveryEvidenceReader, ShipmentDeliveryService, UnconfiguredCompletionClearance,
   UnconfiguredDeliveryEvidenceReader } from '../src/modules/orders/shipment-delivery.service.js';
 import type { DeliveryEvidence } from '../src/modules/orders/shipment-delivery.service.js';
+import { ReturnEligibilityPolicy, ReturnRequestService, UnconfiguredReturnEligibilityPolicy } from '../src/modules/orders/return-request.service.js';
+import type { ReturnPolicyDecision } from '../src/modules/orders/return-request.service.js';
 import { SellerPreparationPolicy, SellerPreparationSettingsService } from '../src/modules/orders/seller-preparation.policy.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
@@ -83,6 +86,11 @@ class FixtureCompletionClearance extends CompletionClearance {
   async isClear(): Promise<boolean> { return this.clear; }
 }
 
+class FixtureReturnPolicy extends ReturnEligibilityPolicy {
+  decision: ReturnPolicyDecision['decision'] = 'eligible';
+  evaluate(): ReturnPolicyDecision { return { decision: this.decision, version: 'fixture-v1' }; }
+}
+
 describe('Payment worker', () => {
   let dataSource: DataSource;
   let scoped: DataSource;
@@ -126,7 +134,9 @@ describe('Payment worker', () => {
         new AddCheckoutQuotePolicySnapshot1796310000000(), new CreateLatePaymentRefunds1796320000000(),
         new AllowSellerCancellationRefunds1796330000000(), new CreateSellerDecisionAudit1796340000000(),
         new CreateSellerPreparation1796350000000(), new CreateShipmentAllocation1796360000000(),
-        new AddShipmentDelivery1796370000000()]) await migration.up(runner);
+        new AddShipmentDelivery1796370000000(), new CreateReturnRequests1796380000000()]) await migration.up(runner);
+      await new CreateReturnRequests1796380000000().down(runner);
+      await new CreateReturnRequests1796380000000().up(runner);
       await new AddShipmentDelivery1796370000000().down(runner);
       await new AddShipmentDelivery1796370000000().up(runner);
       await runner.commitTransaction();
@@ -222,7 +232,7 @@ describe('Payment worker', () => {
     const [attempt] = await scoped.query('SELECT id FROM payment_attempts WHERE parent_order_id=$1', [order.parentOrderId]);
     const [seller] = await scoped.query('SELECT s.id FROM seller_orders s JOIN seller_profiles p ON p.id=s.seller_profile_id ' +
       'WHERE s.parent_order_id=$1 AND p.user_id=$2', [order.parentOrderId,fixture.sellerUser]);
-    return { parent: order.parentOrderId, attempt: attempt.id as string, sellerOrder: seller.id as string, sellerUser: fixture.sellerUser };
+    return { parent: order.parentOrderId, attempt: attempt.id as string, sellerOrder: seller.id as string, sellerUser: fixture.sellerUser, buyer: fixture.buyer };
   }
   class FixtureProvider implements PaymentProviderAdapter {
     initCalls = 0;
@@ -751,5 +761,56 @@ describe('Payment worker', () => {
     expect(done).toMatchObject({ delivered_pending_completion_quantity: 0, completed_quantity: 2 });
     const [audit] = await scoped.query('SELECT count(*) AS n FROM shipment_delivery_evidence WHERE shipment_id=ANY($1::uuid[])', [rows.map((r: { id: string }) => r.id)]);
     expect(audit.n).toBe('2');
+  });
+  it('reserves return quantities, replays commands and blocks completion until withdrawal', async () => {
+    const order = await makeOrder();
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    const [item] = await scoped.query('SELECT id FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    await plans.pickup(shipment.id);
+    const evidence = new FixtureDeliveryEvidence();
+    evidence.proofs.set('return-proof',{ shipmentId: shipment.id, reference: 'return-proof', kind: 'buyer_confirmation' });
+    const clearance = new FixtureCompletionClearance();
+    clearance.clear = true;
+    const delivery = new ShipmentDeliveryService(scoped,new OrderProjectionService(),new OutboxService(scoped),evidence,clearance);
+    await delivery.confirm(shipment.id,'return-proof');
+    const policy = new FixtureReturnPolicy();
+    const returns = new ReturnRequestService(scoped,new OutboxService(scoped),policy);
+    const input = { buyerId: order.buyer, parentId: order.parent, shipmentId: shipment.id, key: 'first', reason: 'Changed mind',
+      items: [{ orderItemId: item.id, quantity: 2 }] };
+    await expect(returns.open({ ...input, buyerId: randomUUID() })).rejects.toThrow();
+    await expect(returns.open({ ...input, items: [{ orderItemId: randomUUID(), quantity: 1 }] })).rejects.toThrow();
+    const results = await Promise.allSettled([returns.open(input),returns.open({ ...input, key: 'second' })]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const winner = results.findIndex((r) => r.status === 'fulfilled');
+    const result = results[winner];
+    if (result.status !== 'fulfilled') throw new Error('Return was not created');
+    const winningInput = { ...input, key: winner === 0 ? 'first' : 'second' };
+    expect(result.value.status).toBe('approved');
+    expect(await returns.open(winningInput)).toEqual(result.value);
+    await expect(returns.open({ ...winningInput, reason: 'Different' })).rejects.toThrow();
+    await expect(returns.withdraw(randomUUID(),result.value.returnId,'withdraw')).rejects.toThrow();
+    await committed(async (m) => {
+      await m.query('ALTER TABLE shipments DISABLE TRIGGER protect_shipment');
+      await m.query("UPDATE shipments SET delivered_at=clock_timestamp()-interval '4 days' WHERE id=$1", [shipment.id]);
+      await m.query('ALTER TABLE shipments ENABLE TRIGGER protect_shipment');
+    });
+    expect(await delivery.completeDue()).toEqual({ completed: 0, blocked: 1, errors: 0 });
+    const withdrawn = await returns.withdraw(order.buyer,result.value.returnId,'withdraw');
+    expect(await returns.withdraw(order.buyer,result.value.returnId,'withdraw')).toEqual(withdrawn);
+    expect(await returns.open(winningInput)).toEqual(result.value);
+    const review = new ReturnRequestService(scoped,new OutboxService(scoped),new UnconfiguredReturnEligibilityPolicy());
+    const reviewed = await review.open({ ...input, key: 'review' });
+    expect(reviewed.status).toBe('review_required');
+    await review.withdraw(order.buyer,reviewed.returnId,'withdraw-review');
+    policy.decision = 'ineligible';
+    await expect(returns.open({ ...input, key: 'ineligible' })).rejects.toThrow();
+    expect(await delivery.completeDue()).toEqual({ completed: 1, blocked: 0, errors: 0 });
+    await expect(committed((m) => new CreateReturnRequests1796380000000().down(m.queryRunner!))).rejects.toThrow('Return history exists');
   });
 });

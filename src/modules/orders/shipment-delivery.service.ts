@@ -107,8 +107,9 @@ export class ShipmentDeliveryService {
             AND max(delivered_at)<=clock_timestamp()-interval '3 days' AS ready,
             max(delivered_at)+interval '3 days' AS eligible_at FROM shipments WHERE seller_order_id=$1`, [row.id]) as Array<{ ready: boolean; eligible_at: Date }>;
           if (!due.ready) return 'skipped';
-          const [refund] = await m.query("SELECT EXISTS(SELECT 1 FROM refunds WHERE seller_order_id=$1 AND status<>'succeeded') AS pending", [row.id]) as Array<{ pending: boolean }>;
-          if (refund.pending || !await this.clearance.isClear(m,scope.parent_order_id,row.id)) return 'blocked';
+          const [holds] = await m.query(`SELECT EXISTS(SELECT 1 FROM refunds WHERE seller_order_id=$1 AND status<>'succeeded')
+            OR EXISTS(SELECT 1 FROM return_requests WHERE seller_order_id=$1 AND status IN ('review_required','approved')) AS pending`, [row.id]) as Array<{ pending: boolean }>;
+          if (holds.pending || !await this.clearance.isClear(m,scope.parent_order_id,row.id)) return 'blocked';
           const items = await m.query(`WITH changed AS (UPDATE order_items
             SET completed_quantity=completed_quantity+delivered_pending_completion_quantity,delivered_pending_completion_quantity=0
             WHERE seller_order_id=$1 AND delivered_pending_completion_quantity>0 RETURNING id) SELECT id FROM changed`, [row.id]) as unknown[];
