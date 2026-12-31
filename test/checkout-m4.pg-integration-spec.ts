@@ -6,6 +6,7 @@ import { AddCheckoutScopedTargets1796250000000 } from '../src/database/migration
 import { CreateCheckoutQuoteEvidence1796260000000 } from '../src/database/migrations/1796260000000-CreateCheckoutQuoteEvidence.js';
 import { CreateCheckoutClaimsAndParentOrders1796270000000 } from '../src/database/migrations/1796270000000-CreateCheckoutClaimsAndParentOrders.js';
 import { CreateSellerOrdersAndOrderItems1796280000000 } from '../src/database/migrations/1796280000000-CreateSellerOrdersAndOrderItems.js';
+import { CreateSellerPreparation1796350000000 } from '../src/database/migrations/1796350000000-CreateSellerPreparation.js';
 import { OrderItem } from '../src/modules/orders/order-item.entity.js';
 import { SellerOrder } from '../src/modules/orders/seller-order.entity.js';
 import { OrderProjectionService } from '../src/modules/orders/order-projection.service.js';
@@ -42,6 +43,7 @@ describe('Checkout M4 seller orders and items', () => {
       await migration.up(runner);
       await migration.down(runner);
       await migration.up(runner);
+      await new CreateSellerPreparation1796350000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
   }, 60_000);

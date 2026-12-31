@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import { InventoryReservationService } from '../inventory/reservations/inventory-reservation.service.js';
 import { OutboxService } from '../outbox/outbox.service.js';
 import { OrderProjectionService } from './order-projection.service.js';
+import { SellerPreparationPolicy } from './seller-preparation.policy.js';
 
 type Action = 'accept' | 'reject' | 'timeout';
 type Decision = { sellerOrderId: string; outcome: 'accepted' | 'cancelled' };
@@ -14,7 +15,8 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 @Injectable()
 export class SellerOrderDecisionService {
   constructor(private readonly db: DataSource, private readonly reservations: InventoryReservationService,
-    private readonly projection: OrderProjectionService, private readonly outbox: OutboxService) {}
+    private readonly projection: OrderProjectionService, private readonly outbox: OutboxService,
+    private readonly preparation: SellerPreparationPolicy = new SellerPreparationPolicy()) {}
 
   accept(orderId: string, userId: string, key: string): Promise<Decision> {
     return this.decide(orderId,'accept',userId,key);
@@ -106,8 +108,12 @@ export class SellerOrderDecisionService {
         throw new ConflictException('Seller qarori uchun holat yoki muddat yaroqsiz');
       }
       if (action === 'accept') {
-        await m.query("UPDATE seller_orders SET fulfillment_status='confirmed',accepted_at=clock_timestamp()," +
-          'action_actor_user_id=$2,version=version+1,updated_at=clock_timestamp() WHERE id=$1', [id,userId]);
+        const policy = await this.preparation.forAcceptance(m);
+        await m.query(`WITH t AS MATERIALIZED (SELECT clock_timestamp() AS at)
+          UPDATE seller_orders SET fulfillment_status='confirmed',accepted_at=t.at,
+          preparation_deadline_at=t.at+$3::int*interval '1 hour',preparation_policy_version=$4,
+          action_actor_user_id=$2,version=version+1,updated_at=t.at FROM t WHERE id=$1`,
+        [id,userId,policy.hours,policy.version]);
       } else {
         for (const item of prepared) await this.reservations.applyPrepared(m,item);
         await m.query('UPDATE order_items SET cancelled_quantity=cancelled_quantity+remaining_unshipped_quantity,' +

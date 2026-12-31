@@ -3,10 +3,12 @@ import { InventoryReservationsModule } from '../inventory/reservations/inventory
 import { OutboxModule } from '../outbox/outbox.module.js';
 import { OrdersModule } from './orders.module.js';
 import { SellerOrderDecisionService } from './seller-order-decision.service.js';
+import { SellerPreparationPolicy, SellerPreparationSettingsService } from './seller-preparation.policy.js';
+import { SellerPreparationService } from './seller-preparation.service.js';
 
 @Module({
   imports: [InventoryReservationsModule, OrdersModule, OutboxModule],
-  providers: [SellerOrderDecisionService],
-  exports: [SellerOrderDecisionService],
+  providers: [SellerOrderDecisionService, SellerPreparationPolicy, SellerPreparationSettingsService, SellerPreparationService],
+  exports: [SellerOrderDecisionService, SellerPreparationService, SellerPreparationSettingsService],
 })
 export class SellerDecisionModule {}

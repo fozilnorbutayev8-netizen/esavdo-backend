@@ -11,6 +11,7 @@ import { AddCheckoutQuotePolicySnapshot1796310000000 } from '../src/database/mig
 import { CreateLatePaymentRefunds1796320000000 } from '../src/database/migrations/1796320000000-CreateLatePaymentRefunds.js';
 import { AllowSellerCancellationRefunds1796330000000 } from '../src/database/migrations/1796330000000-AllowSellerCancellationRefunds.js';
 import { CreateSellerDecisionAudit1796340000000 } from '../src/database/migrations/1796340000000-CreateSellerDecisionAudit.js';
+import { CreateSellerPreparation1796350000000 } from '../src/database/migrations/1796350000000-CreateSellerPreparation.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -20,6 +21,8 @@ import { InventoryReservationReader } from '../src/modules/inventory/reservation
 import { OrderProjectionService } from '../src/modules/orders/order-projection.service.js';
 import { PaymentExpiryService } from '../src/modules/orders/payment-expiry.service.js';
 import { SellerOrderDecisionService } from '../src/modules/orders/seller-order-decision.service.js';
+import { SellerPreparationService } from '../src/modules/orders/seller-preparation.service.js';
+import { SellerPreparationPolicy, SellerPreparationSettingsService } from '../src/modules/orders/seller-preparation.policy.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
 import { PaymentWorkerStateService } from '../src/modules/payments/payment-worker-state.service.js';
@@ -98,7 +101,8 @@ describe('Payment worker', () => {
         new CreateCheckoutClaimsAndParentOrders1796270000000(), new CreateSellerOrdersAndOrderItems1796280000000(),
         new CreateInventoryReservations1796290000000(), new CreatePaymentAndOutboxFoundation1796300000000(),
         new AddCheckoutQuotePolicySnapshot1796310000000(), new CreateLatePaymentRefunds1796320000000(),
-        new AllowSellerCancellationRefunds1796330000000(), new CreateSellerDecisionAudit1796340000000()]) await migration.up(runner);
+        new AllowSellerCancellationRefunds1796330000000(), new CreateSellerDecisionAudit1796340000000(),
+        new CreateSellerPreparation1796350000000()]) await migration.up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -536,5 +540,48 @@ describe('Payment worker', () => {
     expect((await service.reject(other.id,other.user_id,'reject-free','Unavailable')).outcome).toBe('cancelled');
     const [reservation] = await scoped.query('SELECT status FROM inventory_reservations WHERE seller_order_id=$1', [other.id]);
     expect(reservation.status).toBe('released');
+  });
+  it('snapshots preparation at acceptance and audits extension, start and readiness', async () => {
+    const order = await makeOrder();
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const [snapshot] = await scoped.query(`SELECT preparation_policy_version,
+      preparation_deadline_at=accepted_at+interval '24 hours' AS default_deadline FROM seller_orders WHERE id=$1`, [order.sellerOrder]);
+    expect(snapshot).toMatchObject({ preparation_policy_version: 'default-24h-v1', default_deadline: true });
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped));
+    await expect(prep.start(order.sellerOrder,randomUUID(),'start')).rejects.toThrow();
+    await expect(prep.ready(order.sellerOrder,order.sellerUser,'early')).rejects.toThrow();
+    const started = await prep.start(order.sellerOrder,order.sellerUser,'start');
+    expect(started.fulfillmentStatus).toBe('preparing');
+    expect(await prep.start(order.sellerOrder,order.sellerUser,'start')).toEqual(started);
+    await expect(prep.extend(order.sellerOrder,order.sellerUser,'bad','invalid','reason')).rejects.toThrow();
+    const later = new Date(started.preparationDeadlineAt.getTime()+7200000).toISOString();
+    const extended = await prep.extend(order.sellerOrder,order.sellerUser,'extend',later,'Supplier delay');
+    expect(extended.preparationDeadlineAt.toISOString()).toBe(later);
+    await expect(prep.extend(order.sellerOrder,order.sellerUser,'extend',later,'Different')).rejects.toThrow();
+    expect((await prep.ready(order.sellerOrder,order.sellerUser,'ready')).fulfillmentStatus).toBe('ready_to_ship');
+    const audit = await scoped.query('SELECT action,reason FROM seller_preparation_events WHERE seller_order_id=$1 ORDER BY occurred_at,id',
+      [order.sellerOrder]);
+    expect(audit).toEqual([{ action: 'start', reason: null },{ action: 'extend', reason: 'Supplier delay' },{ action: 'ready', reason: null }]);
+    await expect(prep.extend(order.sellerOrder,order.sellerUser,'late',new Date(Date.parse(later)+3600000).toISOString(),'reason')).rejects.toThrow();
+  });
+  it('applies new admin preparation policy only to subsequent acceptances', async () => {
+    const first = await makeOrder();
+    await pay();
+    await decisions().accept(first.sellerOrder,first.sellerUser,'first');
+    const settings = new SellerPreparationSettingsService(scoped,new SellerPreparationPolicy());
+    await expect(settings.update(first.sellerUser,0)).rejects.toThrow();
+    const policy = await settings.update(first.sellerUser,48,'New standard');
+    expect(await settings.current()).toEqual(policy);
+    const second = await makeOrder();
+    await pay();
+    await decisions().accept(second.sellerOrder,second.sellerUser,'second');
+    const rows = await scoped.query(`SELECT id,preparation_policy_version,
+      extract(epoch FROM (preparation_deadline_at-accepted_at))/3600 AS hours FROM seller_orders
+      WHERE id=ANY($1::uuid[]) ORDER BY id`, [[first.sellerOrder,second.sellerOrder]]);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first.sellerOrder, preparation_policy_version: 'default-24h-v1', hours: '24.0000000000000000' }),
+      expect.objectContaining({ id: second.sellerOrder, preparation_policy_version: policy.version, hours: '48.0000000000000000' }),
+    ]));
   });
 });

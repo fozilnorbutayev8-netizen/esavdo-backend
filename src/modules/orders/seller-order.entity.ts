@@ -21,6 +21,10 @@ export class SellerOrder {
   @Column('varchar', { name: 'commission_policy_version', length: 64 }) commissionPolicyVersion: string;
   @Column('timestamptz', { name: 'seller_response_deadline_at', nullable: true }) sellerResponseDeadlineAt: Date | null;
   @Column('timestamptz', { name: 'accepted_at', nullable: true }) acceptedAt: Date | null;
+  @Column('timestamptz', { name: 'preparation_started_at', nullable: true }) preparationStartedAt: Date | null;
+  @Column('timestamptz', { name: 'preparation_deadline_at', nullable: true }) preparationDeadlineAt: Date | null;
+  @Column('varchar', { name: 'preparation_policy_version', length: 64, nullable: true }) preparationPolicyVersion: string | null;
+  @Column('timestamptz', { name: 'ready_to_ship_at', nullable: true }) readyToShipAt: Date | null;
   @Column('timestamptz', { name: 'rejected_at', nullable: true }) rejectedAt: Date | null;
   @Column('timestamptz', { name: 'cancelled_at', nullable: true }) cancelledAt: Date | null;
   @Column('uuid', { name: 'action_actor_user_id', nullable: true }) actionActorUserId: string | null;
