@@ -260,7 +260,7 @@ export class ProductRevisionsService {
         CASE WHEN product_variants.inventory_source='warehouse' THEN
           COALESCE((SELECT SUM(wi.on_hand_quantity::numeric) FROM warehouse_inventories wi JOIN warehouses w ON w.id=wi.warehouse_id AND w.is_active=true WHERE wi.variant_id=product_variants.id),0)
           ELSE stock END AS stock,
-        seller_warehouse_code FROM product_variants WHERE product_id = $1`,
+        seller_warehouse_code, manufacturer_barcode FROM product_variants WHERE product_id = $1`,
       [productId],
     ) as Array<{
       id: string;
@@ -269,6 +269,7 @@ export class ProductRevisionsService {
       price_uzs?: number;
       stock?: unknown;
       seller_warehouse_code?: string | null;
+      manufacturer_barcode?: string | null;
     }>;
     const current = new Map(
       currentRows.map((row) => [
@@ -279,6 +280,7 @@ export class ProductRevisionsService {
           priceUzs: row.price_uzs,
           stock: row.stock === undefined ? undefined : this.parseSafeWarehouseStock(row.stock),
           sellerWarehouseCode: row.seller_warehouse_code,
+          manufacturerBarcode: row.manufacturer_barcode,
         },
       ]),
     );
@@ -295,6 +297,7 @@ export class ProductRevisionsService {
       let priceUzs: number;
       let stock: number;
       let sellerWarehouseCode: string | null;
+      let manufacturerBarcode: string | null;
       if (input.id) {
         const existingVariant = current.get(input.id);
         if (!existingVariant) throw new BadRequestException('Variant ushbu mahsulotga tegishli emas');
@@ -311,6 +314,9 @@ export class ProductRevisionsService {
         sellerWarehouseCode = !allowStagedSku && existingVariant.sellerWarehouseCode !== undefined
           ? existingVariant.sellerWarehouseCode
           : (input.sellerWarehouseCode?.trim() || null);
+        manufacturerBarcode = input.manufacturerBarcode === undefined
+          ? (existingVariant.manufacturerBarcode ?? null)
+          : (input.manufacturerBarcode?.trim() || null);
       } else {
         if (input.priceUzs === undefined) throw new BadRequestException('Variant snapshot qiymatlari noto‘g‘ri');
         if (input.sku) {
@@ -324,11 +330,12 @@ export class ProductRevisionsService {
         priceUzs = input.priceUzs;
         stock = input.stock ?? 0;
         sellerWarehouseCode = input.sellerWarehouseCode?.trim() || null;
+        manufacturerBarcode = input.manufacturerBarcode?.trim() || null;
       }
       return {
         id: input.id ?? null, name: input.name.trim(), sku, priceUzs,
         stock, sellerWarehouseCode,
-        manufacturerBarcode: input.manufacturerBarcode?.trim() || null,
+        manufacturerBarcode,
         isDefault: input.isDefault, isArchived: input.isArchived,
       };
     });

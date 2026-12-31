@@ -26,9 +26,10 @@ function fixture(options: {
   failProductApply?: boolean;
   variantLimit?: number;
   variantLimitUnlimited?: boolean;
-  existingVariants?: Array<{ id: string; sku: string; name?: string; priceUzs?: number; stock?: number; isDefault?: boolean; is_archived?: boolean }>;
+  existingVariants?: Array<{ id: string; sku: string; name?: string; priceUzs?: number; stock?: number; isDefault?: boolean; is_archived?: boolean; manufacturerBarcode?: string | null }>;
   stagedSnapshot?: typeof snapshot;
   sellerBlocked?: boolean;
+  productStatus?: ProductStatus;
   warehouseStock?: unknown;
 } = {}) {
   let currentRevisionStatus = ProductRevisionStatus.PENDING_REVIEW;
@@ -48,6 +49,11 @@ function fixture(options: {
     calls.push({ sql, parameters });
     if (sql.includes('FROM seller_profiles WHERE user_id')) return [sellerRow];
     if (sql.includes('FROM seller_profiles seller')) return [sellerRow];
+    if (sql === 'SELECT category_id FROM products WHERE id=$1 AND seller_id=$2') return [{ category_id: product.category_id }];
+    if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: product.category_id }];
+    if (sql.includes('SELECT id, parent_id, is_active FROM categories')) return [{ id: product.category_id, parent_id: null, is_active: true }];
+    if (sql === 'SELECT id,seller_id,category_id FROM products WHERE id=$1') return [product];
+    if (sql.includes('SELECT product.seller_id, product.category_id AS current_category')) return [{ seller_id: product.seller_id, current_category: product.category_id, snapshot: activeSnapshot }];
     if (sql.includes('FROM products product JOIN seller_profiles')) return options.owner === false ? [] : [product];
     if (sql.includes('SELECT id, name, sku, price_uzs')) {
       return existingVariants.map((row, index) => ({
@@ -57,6 +63,7 @@ function fixture(options: {
         name: row.name ?? (index === 0 ? 'Standart' : `Variant ${index + 1}`),
         priceUzs: row.priceUzs ?? 1000,
         stock: options.warehouseStock ?? row.stock ?? 4,
+        manufacturerBarcode: row.manufacturerBarcode ?? null,
         isDefault: row.isDefault ?? index === 0,
         isArchived: Boolean(row.is_archived),
       }));
@@ -67,13 +74,14 @@ function fixture(options: {
     if (sql.includes('SELECT id, product_id, snapshot, status FROM product_revisions')) {
       return [{ id: 'revision-1', product_id: product.id, snapshot: activeSnapshot, status: currentRevisionStatus }];
     }
-    if (sql.includes('SELECT id, seller_id, name, description, category_id, status FROM products')) return [{ ...product }];
+    if (sql.includes('SELECT id, seller_id, name, description, category_id, status FROM products')) return [{ ...product, status: options.productStatus ?? product.status }];
     if (sql.includes('SELECT id, name, description, category_id, status FROM products')) return [{ ...product }];
     if (sql.includes('FROM product_variants WHERE product_id')) {
       return existingVariants.map((row) => ({
         price_uzs: row.priceUzs ?? 1000,
         stock: options.warehouseStock ?? row.stock ?? 4,
         seller_warehouse_code: null,
+        manufacturer_barcode: row.manufacturerBarcode ?? null,
         ...row,
       }));
     }
@@ -133,6 +141,17 @@ function fixture(options: {
 }
 
 describe('ProductRevisionsService', () => {
+  it('preserves an existing barcode when an edited variant omits it, and permits an explicit clear', async () => {
+    const f = fixture({ existingVariants: [{ id: variant.id, sku: variant.sku, manufacturerBarcode: '4601234567890' }] });
+    const input = { id: variant.id, name: 'Renamed', isDefault: true, isArchived: false };
+    const preserved = await f.service.create('seller-user-1', product.id, { variants: [input] });
+    expect(preserved.snapshot.variants[0]?.manufacturerBarcode).toBe('4601234567890');
+    const cleared = await f.service.create('seller-user-1', product.id, {
+      variants: [{ ...input, manufacturerBarcode: null }],
+    });
+    expect(cleared.snapshot.variants[0]?.manufacturerBarcode).toBeNull();
+  });
+
   it('keeps warehouse stock above int32 exact in revision snapshots', async () => {
     const f = fixture({ warehouseStock: '3000000000' });
     const result = await f.service.create('seller-user-1', product.id, { name: 'Renamed' });
@@ -286,7 +305,7 @@ describe('ProductRevisionsService', () => {
   });
 
   it('rechecks required values before first product approval and requires product rejection reason', async () => {
-    const f = fixture();
+    const f = fixture({ productStatus: ProductStatus.PENDING_REVIEW });
     await f.service.approveProduct(product.id, 'admin-1');
     expect(f.attributeValues.validateRequired).toHaveBeenCalled();
     await expect(f.service.rejectProduct(product.id, 'admin-1', '')).rejects.toBeInstanceOf(BadRequestException);

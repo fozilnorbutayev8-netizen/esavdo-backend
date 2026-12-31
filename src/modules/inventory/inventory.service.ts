@@ -227,6 +227,17 @@ export class InventoryService {
         const seller = await this.getSeller(manager, userId);
         const warehouse = await this.lockWarehouse(manager, warehouseId, seller.id);
         if (!warehouse) throw new NotFoundException('Ombor topilmadi');
+        const previous = await manager.query(
+          'SELECT 1 FROM "inventory_movements" WHERE "idempotency_key"=$1',
+          [`adjust:${dto.idempotencyKey}`],
+        ) as unknown[];
+        if (previous.length) {
+          return this.resolveIdempotency(
+            dto.idempotencyKey, source, 'adjust', warehouseId, variantId,
+            dto.quantityDelta > 0 ? 'manual_adjustment_in' : 'manual_adjustment_out',
+            dto.quantityDelta, manager,
+          );
+        }
         if (!warehouse.is_active) throw new ConflictException('Faol bo‘lmagan omborda qoldiq o‘zgartirib bo‘lmaydi');
         const variant = await this.lockSellerVariant(manager, variantId, seller.id);
         if (!variant) throw new NotFoundException('Variant topilmadi');
@@ -579,8 +590,10 @@ export class InventoryService {
     expectedVariantId: string,
     expectedMovementType: InventoryMovementType,
     expectedQuantityDelta: number,
+    manager?: EntityManager,
   ) {
-    const rows = await this.dataSource.query(
+    const executor = manager ?? this.dataSource;
+    const rows = await executor.query(
       'SELECT "id","warehouse_id","variant_id","movement_type","quantity_delta","quantity_after","source_reference" FROM "inventory_movements" WHERE "idempotency_key"=$1',
       [`${prefix}:${key}`],
     ) as Array<{

@@ -221,6 +221,41 @@ describe('InventoryService', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  it('replays a negative adjustment after it depleted the balance', async () => {
+    let balance = 5;
+    let movement: Record<string, unknown> | undefined;
+    const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true }];
+      if (sql.startsWith('SELECT 1 FROM "inventory_movements"')) return movement ? [{ found: 1 }] : [];
+      if (sql.includes('SELECT "id","warehouse_id","variant_id","movement_type"')) return movement ? [movement] : [];
+      if (sql.includes('SELECT p.id AS product_id')) return [{ product_id: productId, category_id: 'category-1', seller_id: 'seller-1' }];
+      if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: 'category-1', parent_id: null, is_active: true }];
+      if (sql.includes('SELECT id, parent_id, is_active FROM categories')) return [{ id: 'category-1', parent_id: null, is_active: true }];
+      if (sql.includes('SELECT id,category_id,seller_id FROM products')) return [{ id: productId, category_id: 'category-1', seller_id: 'seller-1' }];
+      if (sql.includes('SELECT "id","product_id","stock","inventory_source"')) return [{ id: variantId, product_id: productId, stock: 5, inventory_source: 'warehouse' }];
+      if (sql.includes('SELECT "id","on_hand_quantity" FROM "warehouse_inventories"')) return [{ id: 'balance-1', on_hand_quantity: balance }];
+      if (sql.startsWith('UPDATE "warehouse_inventories"')) { balance = Number(params[0]); return []; }
+      if (sql.includes('INSERT INTO "inventory_movements"')) {
+        movement = {
+          id: 'movement-1', warehouse_id: params[0], variant_id: params[1], movement_type: params[2],
+          quantity_delta: params[3], quantity_after: params[5], source_reference: params[8],
+        };
+        return [{ id: 'movement-1' }];
+      }
+      return [];
+    });
+    const manager = {
+      query,
+      getRepository: vi.fn(() => ({ findOne: vi.fn().mockResolvedValue({ id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null }) })),
+    };
+    const service = new InventoryService({ manager, query, transaction: vi.fn(async (callback: (value: typeof manager) => unknown) => callback(manager)) } as never);
+    const input = { variantId, quantityDelta: -5, reason: 'stock correction', idempotencyKey: 'adjust-negative-001' };
+    await expect(service.adjustInventory('seller-user-1', warehouseA, input)).resolves.toMatchObject({ quantity: 0 });
+    await expect(service.adjustInventory('seller-user-1', warehouseA, input)).resolves.toMatchObject({ quantity: 0, replayed: true });
+    expect(balance).toBe(0);
+    expect(query.mock.calls.filter(([sql]) => sql.startsWith('UPDATE "warehouse_inventories"'))).toHaveLength(1);
+  });
+
   it('replays adjustment across UUID casing and creates only one ledger row', async () => {
     const sourceReference = 'adjustment:' + createHash('sha256')
       .update(JSON.stringify([warehouseA, variantId, 3, 'received stock'])).digest('hex');
