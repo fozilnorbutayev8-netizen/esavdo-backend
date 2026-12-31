@@ -17,6 +17,7 @@ import { SellersModule } from './modules/sellers/sellers.module.js';
 import { StorageModule } from './modules/storage/storage.module.js';
 import { CartModule } from './modules/cart/cart.module.js';
 import { InventoryModule } from './modules/inventory/inventory.module.js';
+import { CheckoutQuoteEvidenceModule } from './modules/checkout/checkout-quote-evidence.module.js';
 
 @Module({
   imports: [
@@ -51,6 +52,7 @@ import { InventoryModule } from './modules/inventory/inventory.module.js';
     StorageModule,
     CartModule,
     InventoryModule,
+    CheckoutQuoteEvidenceModule,
   ],
   controllers: [AppController],
   providers: [AppService],

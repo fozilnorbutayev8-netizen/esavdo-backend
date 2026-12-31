@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { DataSource } from 'typeorm';
+import { CHECKOUT_EVIDENCE_ENTITIES } from '../src/modules/checkout/quote-evidence.entity.js';
 import type { DataSourceOptions } from 'typeorm';
 import { describeDockerCliError, resolveDockerCli } from './docker-cli.mjs';
 import { AuthSession } from '../src/modules/auth/sessions/auth-session.entity.js';
@@ -233,6 +234,7 @@ function createCartTestDataSource(): DataSource {
     ...CART_TEST_DATABASE_TARGET,
     // Include product entity metadata so PostgreSQL integration tests can run ProductsService transactions.
     entities: [
+      ...CHECKOUT_EVIDENCE_ENTITIES,
       User, Role, Permission, SellerProfile, AuthSession,
       Category, CategoryTranslation, CategoryAttribute, AttributeDefinition, AttributeTranslation,
       AttributeOption, AttributeOptionTranslation, Product, ProductVariant, ProductAttributeValue, ProductImage,
