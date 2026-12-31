@@ -1,3 +1,6 @@
+import { CreatePaymentAndOutboxFoundation1796300000000 } from '../src/database/migrations/1796300000000-CreatePaymentAndOutboxFoundation.js';
+import { PAYMENT_ENTITIES } from '../src/modules/payments/payment-foundation.entity.js';
+import { OutboxEvent } from '../src/modules/outbox/outbox-event.entity.js';
 import { AddCheckoutScopedTargets1796250000000 } from '../src/database/migrations/1796250000000-AddCheckoutScopedTargets.js';
 import { CreateCheckoutQuoteEvidence1796260000000 } from '../src/database/migrations/1796260000000-CreateCheckoutQuoteEvidence.js';
 import { CreateCheckoutClaimsAndParentOrders1796270000000 } from '../src/database/migrations/1796270000000-CreateCheckoutClaimsAndParentOrders.js';
@@ -229,6 +232,7 @@ function createCartTestDataSource(): DataSource {
     CreateCheckoutClaimsAndParentOrders1796270000000,
     CreateSellerOrdersAndOrderItems1796280000000,
     CreateInventoryReservations1796290000000,
+    CreatePaymentAndOutboxFoundation1796300000000,
   ];
   let previousTimestamp = 0;
   const seenTimestamps = new Set<number>();
@@ -251,7 +255,7 @@ function createCartTestDataSource(): DataSource {
     entities: [
       ...CHECKOUT_EVIDENCE_ENTITIES,
       CheckoutClaim, OrderOperationClaim, ParentOrder,
-      SellerOrder, OrderItem, ...INVENTORY_RESERVATION_ENTITIES,
+      SellerOrder, OrderItem, ...INVENTORY_RESERVATION_ENTITIES, ...PAYMENT_ENTITIES, OutboxEvent,
       User, Role, Permission, SellerProfile, AuthSession,
       Category, CategoryTranslation, CategoryAttribute, AttributeDefinition, AttributeTranslation,
       AttributeOption, AttributeOptionTranslation, Product, ProductVariant, ProductAttributeValue, ProductImage,
