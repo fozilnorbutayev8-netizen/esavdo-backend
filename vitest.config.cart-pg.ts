@@ -5,7 +5,7 @@ export default defineConfig({
   test: {
     globals: true,
     root: './',
-    include: ['test/cart.pg-integration-spec.ts', 'test/checkout-m1.pg-integration-spec.ts'],
+    include: ['test/cart.pg-integration-spec.ts', 'test/checkout-m1.pg-integration-spec.ts', 'test/inventory.pg-integration-spec.ts'],
     testTimeout: 30_000,
     hookTimeout: 60_000,
     fileParallelism: false,
