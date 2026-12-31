@@ -15,9 +15,9 @@ windows and legal exceptions still require approval before enabling it.
 An active request blocks seller-order completion under the same parent-order
 transaction lock. This is a conservative seller-order hold. The future settlement
 workflow must calculate holds for the affected amount and coordinate with the
-same lock. Physical receipt, inspection, refund calculation, restocking and
-dispute resolution remain separate workflows. No public return endpoint or
-refund is enabled by this module.
+same lock. Physical receipt and inspection are recorded by the return handling
+workflow. Refund calculation and dispute resolution remain separate workflows.
+No public return endpoint or refund execution is enabled by this module.
 
 Migration `1796380000000` adds the request records and extends operation claims.
 Rollback refuses to remove return history. PostgreSQL integration coverage is in

@@ -15,6 +15,7 @@ import { CreateSellerPreparation1796350000000 } from '../src/database/migrations
 import { CreateShipmentAllocation1796360000000 } from '../src/database/migrations/1796360000000-CreateShipmentAllocation.js';
 import { AddShipmentDelivery1796370000000 } from '../src/database/migrations/1796370000000-AddShipmentDelivery.js';
 import { CreateReturnRequests1796380000000 } from '../src/database/migrations/1796380000000-CreateReturnRequests.js';
+import { AddReturnHandling1796390000000 } from '../src/database/migrations/1796390000000-AddReturnHandling.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -31,6 +32,8 @@ import { CompletionClearance, DeliveryEvidenceReader, ShipmentDeliveryService, U
 import type { DeliveryEvidence } from '../src/modules/orders/shipment-delivery.service.js';
 import { ReturnEligibilityPolicy, ReturnRequestService, UnconfiguredReturnEligibilityPolicy } from '../src/modules/orders/return-request.service.js';
 import type { ReturnPolicyDecision } from '../src/modules/orders/return-request.service.js';
+import { ReturnHandlingService } from '../src/modules/orders/return-handling.service.js';
+import { ReturnRestockService } from '../src/modules/inventory/return-restock.service.js';
 import { SellerPreparationPolicy, SellerPreparationSettingsService } from '../src/modules/orders/seller-preparation.policy.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
@@ -139,6 +142,9 @@ describe('Payment worker', () => {
       await new CreateReturnRequests1796380000000().up(runner);
       await new AddShipmentDelivery1796370000000().down(runner);
       await new AddShipmentDelivery1796370000000().up(runner);
+      await new AddReturnHandling1796390000000().up(runner);
+      await new AddReturnHandling1796390000000().down(runner);
+      await new AddReturnHandling1796390000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -812,5 +818,51 @@ describe('Payment worker', () => {
     await expect(returns.open({ ...input, key: 'ineligible' })).rejects.toThrow();
     expect(await delivery.completeDue()).toEqual({ completed: 1, blocked: 0, errors: 0 });
     await expect(committed((m) => new CreateReturnRequests1796380000000().down(m.queryRunner!))).rejects.toThrow('Return history exists');
+  });
+  it.each([
+    { label: 'rejected', unsellable: 0, rejected: 1, status: 'inspection_review', returned: 1 },
+    { label: 'unsellable', unsellable: 1, rejected: 0, status: 'inspection_complete', returned: 2 },
+  ])('records $label inspection and restocks only sellable quantities once', async (scenario) => {
+    const order = await makeOrder();
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id,warehouse_id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    const [item] = await scoped.query('SELECT id,variant_id FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    await plans.pickup(shipment.id);
+    const evidence = new FixtureDeliveryEvidence();
+    const proof = 'handling-proof-' + shipment.id;
+    evidence.proofs.set(proof,{ shipmentId: shipment.id, reference: proof, kind: 'buyer_confirmation' });
+    const delivery = new ShipmentDeliveryService(scoped,new OrderProjectionService(),new OutboxService(scoped),evidence,new FixtureCompletionClearance());
+    await delivery.confirm(shipment.id,proof);
+    const returns = new ReturnRequestService(scoped,new OutboxService(scoped),new UnconfiguredReturnEligibilityPolicy());
+    const input = { buyerId: order.buyer, parentId: order.parent, shipmentId: shipment.id, key: 'open', reason: 'Return',
+      items: [{ orderItemId: item.id, quantity: 2 }] };
+    const request = await returns.open(input);
+    const handling = new ReturnHandlingService(scoped,new OutboxService(scoped),new ReturnRestockService());
+    await expect(handling.decide(request.returnId,order.buyer,'decide',true,'Accept')).rejects.toThrow();
+    const decision = await handling.decide(request.returnId,order.sellerUser,'decide',true,'Review approved');
+    expect(await handling.decide(request.returnId,order.sellerUser,'decide',true,'Review approved')).toEqual(decision);
+    await expect(handling.receive(request.returnId,order.sellerUser,'receive',randomUUID())).rejects.toThrow();
+    await handling.receive(request.returnId,order.sellerUser,'receive',shipment.warehouse_id);
+    await expect(returns.withdraw(order.buyer,request.returnId,'withdraw')).rejects.toThrow();
+    const line = { orderItemId: item.id, sellable: 1, unsellable: scenario.unsellable, rejected: scenario.rejected, condition: 'One damaged' };
+    await expect(handling.inspect(request.returnId,order.sellerUser,'inspect',[{ ...line, rejected: 2 }])).rejects.toThrow();
+    const inspected = await handling.inspect(request.returnId,order.sellerUser,'inspect',[line],['photo-1']);
+    expect(inspected.status).toBe(scenario.status);
+    expect(await handling.inspect(request.returnId,order.sellerUser,'inspect',[line],['photo-1'])).toEqual(inspected);
+    await expect(handling.inspect(request.returnId,order.sellerUser,'inspect',[{ ...line, sellable: 2, unsellable: 0, rejected: 0 }])).rejects.toThrow();
+    const [balance] = await scoped.query('SELECT on_hand_quantity FROM warehouse_inventories WHERE warehouse_id=$1 AND variant_id=$2', [shipment.warehouse_id,item.variant_id]);
+    expect(balance.on_hand_quantity).toBe(9);
+    const [quantity] = await scoped.query('SELECT returned_quantity FROM order_items WHERE id=$1', [item.id]);
+    expect(quantity.returned_quantity).toBe(scenario.returned);
+    const [movement] = await scoped.query("SELECT count(*) AS n,sum(quantity_delta) AS qty FROM inventory_movements WHERE movement_type='return_restock' AND source_reference=$1", ['return:' + request.returnId]);
+    expect(movement).toMatchObject({ n: '1', qty: '1' });
+    const [event] = await scoped.query("SELECT count(*) AS n FROM outbox_events WHERE idempotency_key=$1 AND event_type='return.refund_required'", ['return:refund-required:' + request.returnId]);
+    expect(event.n).toBe('1');
+    await expect(returns.open({ ...input, key: 'again', items: [{ orderItemId: item.id, quantity: 1 }] })).rejects.toThrow();
   });
 });
