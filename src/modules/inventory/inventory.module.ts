@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { InventoryReservationsModule } from './reservations/inventory-reservations.module.js';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { SecurityModule } from '../auth/security.module.js';
 import { RolesModule } from '../roles/roles.module.js';
@@ -13,9 +14,9 @@ import { InventoryService } from './inventory.service.js';
 import { SellerWarehousesController } from './seller-warehouses.controller.js';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([Warehouse, WarehouseInventory, InventoryMovement, ProductVariant, SellerProfile]), SecurityModule, RolesModule, SellersModule],
+  imports: [TypeOrmModule.forFeature([Warehouse, WarehouseInventory, InventoryMovement, ProductVariant, SellerProfile]), SecurityModule, RolesModule, SellersModule, InventoryReservationsModule],
   controllers: [SellerWarehousesController, AdminWarehousesController],
   providers: [InventoryService],
-  exports: [InventoryService],
+  exports: [InventoryService, InventoryReservationsModule],
 })
 export class InventoryModule {}
