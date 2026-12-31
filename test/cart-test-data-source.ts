@@ -1,3 +1,8 @@
+import { AddCheckoutScopedTargets1796250000000 } from '../src/database/migrations/1796250000000-AddCheckoutScopedTargets.js';
+import { CreateCheckoutQuoteEvidence1796260000000 } from '../src/database/migrations/1796260000000-CreateCheckoutQuoteEvidence.js';
+import { CreateCheckoutClaimsAndParentOrders1796270000000 } from '../src/database/migrations/1796270000000-CreateCheckoutClaimsAndParentOrders.js';
+import { CreateSellerOrdersAndOrderItems1796280000000 } from '../src/database/migrations/1796280000000-CreateSellerOrdersAndOrderItems.js';
+import { CreateInventoryReservations1796290000000 } from '../src/database/migrations/1796290000000-CreateInventoryReservations.js';
 import { execFileSync } from 'node:child_process';
 import { DataSource } from 'typeorm';
 import { CHECKOUT_EVIDENCE_ENTITIES } from '../src/modules/checkout/quote-evidence.entity.js';
@@ -219,6 +224,11 @@ function createCartTestDataSource(): DataSource {
     ArchiveProductAttributeValues1796120000000,
     CreateCarts1796230000000,
     CreateWarehousesAndInventory1796240000000,
+    AddCheckoutScopedTargets1796250000000,
+    CreateCheckoutQuoteEvidence1796260000000,
+    CreateCheckoutClaimsAndParentOrders1796270000000,
+    CreateSellerOrdersAndOrderItems1796280000000,
+    CreateInventoryReservations1796290000000,
   ];
   let previousTimestamp = 0;
   const seenTimestamps = new Set<number>();

@@ -152,10 +152,8 @@ describe('Cart PostgreSQL integration', () => {
     expect(firstRun).toEqual([]);
     await expect(dataSource.query(`SELECT to_regclass('public.carts') AS table_name`)).resolves.toEqual([{ table_name: 'carts' }]);
 
-    // Run this before tests create warehouse or movement rows. The inventory
-    // migration intentionally refuses rollback once inventory data exists.
-    await dataSource.undoLastMigration({ transaction: 'all' });
-    await dataSource.undoLastMigration({ transaction: 'all' });
+    // Roll back dependent checkout migrations first, before any test creates history.
+    for (let i = 0; i < 7; i++) await dataSource.undoLastMigration({ transaction: 'all' });
     const tables = await dataSource.query(`
       SELECT to_regclass('public.carts') AS carts,
         to_regclass('public.cart_items') AS cart_items,
@@ -169,6 +167,11 @@ describe('Cart PostgreSQL integration', () => {
     expect(rerun.map((migration) => migration.name)).toEqual([
       CreateCarts1796230000000.name,
       'CreateWarehousesAndInventory1796240000000',
+      'AddCheckoutScopedTargets1796250000000',
+      'CreateCheckoutQuoteEvidence1796260000000',
+      'CreateCheckoutClaimsAndParentOrders1796270000000',
+      'CreateSellerOrdersAndOrderItems1796280000000',
+      'CreateInventoryReservations1796290000000',
     ]);
   });
 

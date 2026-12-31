@@ -17,6 +17,12 @@ describe('Checkout M2 quote evidence', () => {
     await runner.connect();
     await runner.startTransaction();
     try {
+      const schema = 'm2_' + randomUUID().replaceAll('-', '');
+      await runner.query('CREATE SCHEMA "' + schema + '"');
+      await runner.query('SET LOCAL search_path TO "' + schema + '", public');
+      for (const table of ['users','seller_profiles','products','product_variants','warehouses']) {
+        await runner.query('CREATE TABLE "' + schema + '".' + table + ' (LIKE public.' + table + ' INCLUDING ALL)');
+      }
       await new AddCheckoutScopedTargets1796250000000().up(runner);
       await migration.up(runner);
       await work(runner);
@@ -116,7 +122,7 @@ describe('Checkout M2 quote evidence', () => {
   it('requires every quote item to have a consent choice and rolls back empty schema', async () => {
     await withSchema(async (runner) => {
       await migration.down(runner);
-      expect(await runner.query("SELECT to_regclass('checkout_quotes') AS name")).toEqual([{ name: null }]);
+      expect(await runner.query("SELECT to_regclass(current_schema() || '.checkout_quotes') AS name")).toEqual([{ name: null }]);
       await migration.up(runner);
       const s = await seed(runner);
       await runner.query(`INSERT INTO checkout_consents (id,quote_id,buyer_user_id,quote_hash,consent_hash,accepted_shipment_plan)

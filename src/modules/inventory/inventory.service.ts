@@ -6,6 +6,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import { isUUID } from 'class-validator';
 import { lockCategoryAncestors } from '../../products/categories/category-locking.js';
 import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../sellers/seller-profile.entity.js';
+import { assertBalanceCoversReservations } from './reservations/reservation-balance-guard.js';
 import type { InventoryMovementType } from './inventory-movement.entity.js';
 import { CreateWarehouseDto, InventoryListQueryDto, UpdateWarehouseDto } from './dto/warehouse.dto.js';
 
@@ -246,6 +247,7 @@ export class InventoryService {
         const after = balance.on_hand_quantity + dto.quantityDelta;
         if (after < 0) throw new ConflictException('Omborda yetarli qoldiq yo‘q');
         if (after > 2147483647) throw new ConflictException('Qoldiq ruxsat etilgan chegaradan oshdi');
+        await assertBalanceCoversReservations(manager, warehouseId, variantId, after);
         await manager.query('UPDATE "warehouse_inventories" SET "on_hand_quantity"=$1,"updated_at"=now() WHERE "id"=$2', [after, balance.id]);
         const key = `adjust:${dto.idempotencyKey}`;
         const result = await this.insertMovement(manager, {
@@ -322,6 +324,8 @@ export class InventoryService {
         if (!source || !destination) throw new ConflictException('Ombor qoldig‘i yozuvi topilmadi');
         if (source.on_hand_quantity < dto.quantity) throw new ConflictException('Manba omborda yetarli qoldiq yo‘q');
         if (destination.on_hand_quantity + dto.quantity > 2147483647) throw new ConflictException('Qabul qiluvchi ombor qoldig‘i chegaradan oshadi');
+        await assertBalanceCoversReservations(manager, sourceWarehouseId, variantId, source.on_hand_quantity - dto.quantity);
+        await assertBalanceCoversReservations(manager, destinationWarehouseId, variantId, destination.on_hand_quantity + dto.quantity);
         const transferId = randomUUID();
         await manager.query('UPDATE "warehouse_inventories" SET "on_hand_quantity"=$1,"updated_at"=now() WHERE "id"=$2', [source.on_hand_quantity - dto.quantity, source.id]);
         await manager.query('UPDATE "warehouse_inventories" SET "on_hand_quantity"=$1,"updated_at"=now() WHERE "id"=$2', [destination.on_hand_quantity + dto.quantity, destination.id]);
@@ -491,6 +495,7 @@ export class InventoryService {
         const balances = await manager.query('SELECT "id","on_hand_quantity" FROM "warehouse_inventories" WHERE "warehouse_id"=$1 AND "variant_id"=$2 FOR UPDATE', [warehouseId, variant.id]) as BalanceRow[];
         const balance = balances[0];
         if (!balance || parseSafeBigInt(balance.on_hand_quantity) !== 0n) throw new ConflictException('Opening balance uchun maqsad ombor qoldig‘i nol bo‘lishi kerak');
+        await assertBalanceCoversReservations(manager, warehouseId, variant.id, openingStock);
         const movement = await this.insertMovement(manager, {
           warehouseId, variantId: variant.id, movementType: 'opening_balance', delta: openingStock,
           before: 0, after: openingStock, reason: 'seller_confirmed_legacy_stock', actorUserId: seller.userId,
@@ -514,10 +519,14 @@ export class InventoryService {
     }
     const selected = [];
     for (const line of lines) {
-      const rows = await this.dataSource.query(`SELECT w."id" AS "warehouseId",w."name",w."latitude",w."longitude",w."priority",wi."on_hand_quantity" AS "quantity"
+      const rows = await this.dataSource.query(`SELECT w."id" AS "warehouseId",w."name",w."latitude",w."longitude",w."priority",wi."on_hand_quantity" - coalesce((SELECT sum(r.remaining_quantity) FROM inventory_reservation_items r
+          WHERE r.warehouse_id=wi.warehouse_id AND r.variant_id=wi.variant_id AND r.remaining_quantity > 0
+          AND r.status IN ('payment_pending','confirmed','partially_settled')),0) AS "quantity"
         FROM "warehouse_inventories" wi JOIN "warehouses" w ON w."id"=wi."warehouse_id"
         JOIN "product_variants" v ON v."id"=wi."variant_id" JOIN "products" p ON p."id"=v."product_id"
-        WHERE wi."variant_id"=$1 AND p."seller_id"=w."seller_id" AND v."inventory_source"='warehouse' AND w."is_active"=true AND wi."on_hand_quantity">=$2`, [line.variantId, line.quantity]) as Array<{ warehouseId: string; name: string; latitude: string | number; longitude: string | number; priority: number; quantity: number }>;
+        WHERE wi."variant_id"=$1 AND p."seller_id"=w."seller_id" AND v."inventory_source"='warehouse' AND w."is_active"=true AND wi."on_hand_quantity" - coalesce((SELECT sum(r.remaining_quantity) FROM inventory_reservation_items r
+          WHERE r.warehouse_id=wi.warehouse_id AND r.variant_id=wi.variant_id AND r.remaining_quantity > 0
+          AND r.status IN ('payment_pending','confirmed','partially_settled')),0)>=$2`, [line.variantId, line.quantity]) as Array<{ warehouseId: string; name: string; latitude: string | number; longitude: string | number; priority: number; quantity: number }>;
       const fulfillingRows = rows.filter((row) => Number(row.quantity) >= line.quantity);
       if (!fulfillingRows.length) throw new ConflictException('Bitta faol omborda so‘ralgan miqdor to‘liq mavjud emas');
       const candidates = fulfillingRows.map((row) => {
@@ -526,7 +535,7 @@ export class InventoryService {
       });
       candidates.sort((a, b) => a.distanceMeters - b.distanceMeters || a.priority - b.priority || a.warehouseId.localeCompare(b.warehouseId));
       const winner = candidates[0];
-      selected.push({ variantId: line.variantId, warehouseId: winner.warehouseId, distanceKm: winner.distanceKm, availableQuantity: winner.quantity });
+      selected.push({ variantId: line.variantId, warehouseId: winner.warehouseId, distanceKm: winner.distanceKm, availableQuantity: Number(winner.quantity) });
     }
     return selected;
   }

@@ -9,6 +9,7 @@ const productId = '123e4567-e89b-42d3-a456-426614174003';
 
 function inventoryQueries(handler: (sql: string, params: unknown[]) => Promise<unknown[]>) {
   return vi.fn(async (sql: string, params: unknown[] = []) => {
+    if (sql.startsWith('SELECT coalesce(sum(remaining_quantity),0)')) return [{ reserved: '0', isolation: 'read committed' }];
     if (sql.includes('SELECT p.id AS product_id')) return [{ product_id: productId, category_id: 'category-1', seller_id: 'seller-1' }];
     if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: 'category-1' }];
     if (sql.includes('SELECT id, parent_id, is_active FROM categories')) return [{ id: 'category-1', parent_id: null, is_active: true }];
@@ -231,6 +232,7 @@ describe('InventoryService', () => {
     let balance = 5;
     let movement: Record<string, unknown> | undefined;
     const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.startsWith('SELECT coalesce(sum(remaining_quantity),0)')) return [{ reserved: '0', isolation: 'read committed' }];
       if (sql.includes('FROM "warehouses" w')) return [{ id: warehouseA, seller_id: 'seller-1', is_active: true }];
       if (sql.startsWith('SELECT 1 FROM "inventory_movements"')) return movement ? [{ found: 1 }] : [];
       if (sql.includes('SELECT "id","warehouse_id","variant_id","movement_type"')) return movement ? [movement] : [];
