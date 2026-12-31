@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { PaymentWorkerRootModule } from './modules/payments/payment-worker-root.module.js';
 import { PaymentExpiryService } from './modules/orders/payment-expiry.service.js';
 import { LateRefundService } from './modules/payments/late-refund.service.js';
+import { SellerOrderDecisionService } from './modules/orders/seller-order-decision.service.js';
 
 async function main() {
   const app = await NestFactory.createApplicationContext(PaymentWorkerRootModule, { logger: ['error','warn','log'] });
@@ -15,11 +16,13 @@ async function main() {
   try {
     const expiry = app.get(PaymentExpiryService);
     const refunds = app.get(LateRefundService);
+    const sellers = app.get(SellerOrderDecisionService);
     const owner = 'lifecycle-' + randomUUID();
     while (!stopping) {
       const expired = await expiry.runBatch(owner);
+      const decisions = await sellers.runTimeoutBatch();
       const refund = await refunds.runBatch(owner,1);
-      if (expired.errors || refund.errors) log.warn('Lifecycle batch had recoverable errors');
+      if (expired.errors || decisions.errors || refund.errors) log.warn('Lifecycle batch had recoverable errors');
       if (!stopping) await new Promise<void>((resolve) => setTimeout(resolve,1000));
     }
   } finally {

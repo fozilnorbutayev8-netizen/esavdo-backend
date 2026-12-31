@@ -9,6 +9,8 @@ import { CreateInventoryReservations1796290000000 } from '../src/database/migrat
 import { CreatePaymentAndOutboxFoundation1796300000000 } from '../src/database/migrations/1796300000000-CreatePaymentAndOutboxFoundation.js';
 import { AddCheckoutQuotePolicySnapshot1796310000000 } from '../src/database/migrations/1796310000000-AddCheckoutQuotePolicySnapshot.js';
 import { CreateLatePaymentRefunds1796320000000 } from '../src/database/migrations/1796320000000-CreateLatePaymentRefunds.js';
+import { AllowSellerCancellationRefunds1796330000000 } from '../src/database/migrations/1796330000000-AllowSellerCancellationRefunds.js';
+import { CreateSellerDecisionAudit1796340000000 } from '../src/database/migrations/1796340000000-CreateSellerDecisionAudit.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -17,6 +19,7 @@ import { InventoryReservationService } from '../src/modules/inventory/reservatio
 import { InventoryReservationReader } from '../src/modules/inventory/reservations/inventory-reservation.reader.js';
 import { OrderProjectionService } from '../src/modules/orders/order-projection.service.js';
 import { PaymentExpiryService } from '../src/modules/orders/payment-expiry.service.js';
+import { SellerOrderDecisionService } from '../src/modules/orders/seller-order-decision.service.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
 import { PaymentWorkerStateService } from '../src/modules/payments/payment-worker-state.service.js';
@@ -32,23 +35,26 @@ import type { QuoteCalculation, QuoteCalculationInput } from '../src/modules/che
 import { initializeCartTestDatabase } from './cart-test-data-source.js';
 
 class FixtureQuotePolicy extends QuoteCalculationPolicy {
+  constructor(private readonly freeSeller?: string) { super(); }
   async calculate(input: QuoteCalculationInput): Promise<QuoteCalculation> {
-    const line = input.lines[0];
-    const balance = input.balances.find((b) => b.variant_id === line.variant_id)!;
     const selected = input.lines.filter((l) => input.selectedCartItemIds.includes(l.cart_item_id));
+    const sellers = [...new Set(input.lines.map((l) => l.seller_profile_id))];
     return {
       calculationVersion: 'test-v1', expiresAt: new Date(Date.now() + 600_000),
       addressSnapshot: { addressId: input.addressId, buyerUserId: input.buyerUserId, revision: 'test' },
-      policySnapshot: { version: 'test', sellerPolicies: {
-        [line.seller_profile_id]: { commissionRateBps: 500, commissionPolicyVersion: 'test' },
-      } }, taxAmount: null,
+      policySnapshot: { version: 'test', sellerPolicies: Object.fromEntries(sellers.map((id) =>
+        [id,{ commissionRateBps: 500, commissionPolicyVersion: 'test' }])) }, taxAmount: null,
       lines: new Map(input.lines.map((l) => [l.cart_item_id, { available: true, unavailableReason: null, oldUnitPrice: null,
-        unitPrice: '100', marketplaceDiscount: '10', sellerDiscount: '5', discountInputs: {} }])),
-      shipments: selected.length ? [{ sellerId: line.seller_profile_id, warehouseId: balance.warehouse_id, deliveryMode: 'seller_delivery',
+        unitPrice: l.seller_profile_id === this.freeSeller ? '0' : '100',
+        marketplaceDiscount: l.seller_profile_id === this.freeSeller ? '0' : '10',
+        sellerDiscount: l.seller_profile_id === this.freeSeller ? '0' : '5', discountInputs: {} }])),
+      shipments: sellers.filter((id) => selected.some((l) => l.seller_profile_id === id)).map((id) => ({
+        sellerId: id, warehouseId: input.balances.find((b) => b.variant_id === selected.find((l) => l.seller_profile_id === id)!.variant_id)!.warehouse_id,
+        deliveryMode: 'seller_delivery' as const,
         roadDistanceM: 1000, etaValue: '15', etaUnit: 'minutes', routeProvider: 'test', routeReference: null,
         routeVersion: 'test', routeCalculatedAt: new Date(), tariffId: 'test', tariffVersion: 'test',
-        tariffInputs: {}, deliveryFee: '5', destinationSnapshot: {},
-        allocations: selected.map((l) => ({ cartItemId: l.cart_item_id, quantity: l.quantity })) }] : [],
+        tariffInputs: {}, deliveryFee: id === this.freeSeller ? '0' : '5', destinationSnapshot: {},
+        allocations: selected.filter((l) => l.seller_profile_id === id).map((l) => ({ cartItemId: l.cart_item_id, quantity: l.quantity })) })),
     };
   }
 }
@@ -91,7 +97,8 @@ describe('Payment worker', () => {
       for (const migration of [new AddCheckoutScopedTargets1796250000000(), new CreateCheckoutQuoteEvidence1796260000000(),
         new CreateCheckoutClaimsAndParentOrders1796270000000(), new CreateSellerOrdersAndOrderItems1796280000000(),
         new CreateInventoryReservations1796290000000(), new CreatePaymentAndOutboxFoundation1796300000000(),
-        new AddCheckoutQuotePolicySnapshot1796310000000(), new CreateLatePaymentRefunds1796320000000()]) await migration.up(runner);
+        new AddCheckoutQuotePolicySnapshot1796310000000(), new CreateLatePaymentRefunds1796320000000(),
+        new AllowSellerCancellationRefunds1796330000000(), new CreateSellerDecisionAudit1796340000000()]) await migration.up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -119,16 +126,33 @@ describe('Payment worker', () => {
       await m.query('INSERT INTO warehouse_inventories (warehouse_id,variant_id,on_hand_quantity) VALUES ($1,$2,10)', [warehouse,variant]);
       await m.query('INSERT INTO carts (id,user_id) VALUES ($1,$2)', [cart,buyer]);
       await m.query('INSERT INTO cart_items (id,cart_id,variant_id,quantity) VALUES ($1,$2,$3,2)', [line,cart,variant]);
-      return { buyer, address: randomUUID(), line, variant };
+      return { buyer, address: randomUUID(), line, variant, sellerUser, cart, category };
     });
   }
   function consentService() { return new CheckoutConsentService(scoped); }
-  async function command() {
+  async function command(multi = false, free = false) {
     const fixture = await seed();
-    const quote = await service().create(fixture.buyer, fixture.address);
+    const lines = [fixture.line];
+    let freeSeller: string | undefined;
+    if (multi) {
+      const line = randomUUID();
+      await committed(async (m) => {
+        const user = randomUUID(), seller = randomUUID(), product = randomUUID(), variant = randomUUID(), warehouse = randomUUID();
+        if (free) freeSeller = seller;
+        await m.query('INSERT INTO users (id,phone,"isActive") VALUES ($1,$2,true)', [user, '+99890' + randomInt(1_000_000,9_999_999)]);
+        await m.query("INSERT INTO seller_profiles (id,user_id,business_name,approval_status,seller_status) VALUES ($1,$2,'Seller 2','approved','active')", [seller,user]);
+        await m.query("INSERT INTO products (id,seller_id,category_id,name,status) VALUES ($1,$2,$3,'Product 2','approved')", [product,seller,fixture.category]);
+        await m.query("INSERT INTO product_variants (id,product_id,name,sku,price_uzs,stock,inventory_source) VALUES ($1,$2,'Variant',$3,100,10,'warehouse')", [variant,product,variant]);
+        await m.query("INSERT INTO warehouses (id,seller_id,name,address,latitude,longitude) VALUES ($1,$2,'W','Address',41,69)", [warehouse,seller]);
+        await m.query('INSERT INTO warehouse_inventories (warehouse_id,variant_id,on_hand_quantity) VALUES ($1,$2,10)', [warehouse,variant]);
+        await m.query('INSERT INTO cart_items (id,cart_id,variant_id,quantity) VALUES ($1,$2,$3,2)', [line,fixture.cart,variant]);
+      });
+      lines.push(line);
+    }
+    const quote = await service(new FixtureQuotePolicy(freeSeller)).create(fixture.buyer, fixture.address);
     return { fixture, quote, body: {
       quoteId: quote.id as string, quoteHash: quote.payload_hash as string, accept: true as const,
-      selectedCartItemIds: [fixture.line], acceptedShipmentPlan: quote.shipments.map((s) => ({
+      selectedCartItemIds: lines, acceptedShipmentPlan: quote.shipments.map((s) => ({
         quoteShipmentId: s.id as string, deliveryFee: s.delivery_fee as string,
       })),
     } };
@@ -139,7 +163,8 @@ describe('Payment worker', () => {
         publicOrderNumber: 'P-' + input.parentOrderId, paymentProvider: 'test',
         addressSnapshot: input.quote.delivery_address_snapshot,
         items: new Map(input.items.map((i) => [i.id, {
-          unitPrice: '100', marketplaceDiscount: '10', sellerDiscount: '5', discountInputs: {},
+          unitPrice: i.current_unit_price!, marketplaceDiscount: i.marketplace_discount_amount,
+          sellerDiscount: i.seller_discount_amount, discountInputs: {},
           attributesSnapshot: i.attributes_snapshot, discountAllocation: {}, returnPolicy: {}, pricingVersion: 'test',
         }])),
         shipments: new Map(input.shipments.map((s) => [s.id, {
@@ -151,15 +176,17 @@ describe('Payment worker', () => {
       };
     }
   }
-  async function makeOrder() {
-    const { fixture, body } = await command();
+  async function makeOrder(multi = false, free = false) {
+    const { fixture, body } = await command(multi,free);
     const consent = await consentService().create(fixture.buyer,body);
     const checkout = new CheckoutOrchestrationService(scoped,new CheckoutValidationService(),new FixtureCheckoutPolicy(),
       new InventoryReservationService(),new OrderProjectionService(),new OutboxService(scoped));
     const order = await checkout.checkout({ buyerUserId: fixture.buyer, quoteId: body.quoteId, consentId: consent.id,
       idempotencyKey: 'worker', selectedCartItemIds: body.selectedCartItemIds });
     const [attempt] = await scoped.query('SELECT id FROM payment_attempts WHERE parent_order_id=$1', [order.parentOrderId]);
-    return { parent: order.parentOrderId, attempt: attempt.id as string };
+    const [seller] = await scoped.query('SELECT s.id FROM seller_orders s JOIN seller_profiles p ON p.id=s.seller_profile_id ' +
+      'WHERE s.parent_order_id=$1 AND p.user_id=$2', [order.parentOrderId,fixture.sellerUser]);
+    return { parent: order.parentOrderId, attempt: attempt.id as string, sellerOrder: seller.id as string, sellerUser: fixture.sellerUser };
   }
   class FixtureProvider implements PaymentProviderAdapter {
     initCalls = 0;
@@ -417,5 +444,97 @@ describe('Payment worker', () => {
     expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
     const [after] = await scoped.query('SELECT count(*) AS n FROM refunds WHERE parent_order_id=$1', [order.parent]);
     expect(after.n).toBe('1');
+  });
+  function decisions() {
+    return new SellerOrderDecisionService(scoped,new InventoryReservationService(),new OrderProjectionService(),new OutboxService(scoped));
+  }
+  async function pay() {
+    const provider = new FixtureProvider();
+    provider.initKind = 'succeeded';
+    expect(await worker(provider).worker.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+  }
+  async function sellerDue(id: string) {
+    await committed(async (m) => {
+      await m.query('ALTER TABLE seller_orders DISABLE TRIGGER protect_snapshot');
+      await m.query("UPDATE seller_orders SET seller_response_deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1", [id]);
+      await m.query('ALTER TABLE seller_orders ENABLE TRIGGER protect_snapshot');
+    });
+  }
+  it('accepts only the owner and replays the same decision', async () => {
+    const order = await makeOrder();
+    await pay();
+    const service = decisions();
+    await expect(service.accept(order.sellerOrder,randomUUID(),'key')).rejects.toThrow();
+    const result = await service.accept(order.sellerOrder,order.sellerUser,'key');
+    expect(result.outcome).toBe('accepted');
+    expect(await service.accept(order.sellerOrder,order.sellerUser,'key')).toEqual(result);
+    const audit = await scoped.query('SELECT action,actor_user_id FROM seller_order_decisions WHERE seller_order_id=$1', [order.sellerOrder]);
+    expect(audit).toEqual([expect.objectContaining({ action: 'accept', actor_user_id: order.sellerUser })]);
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'confirmed', reservation_status: 'confirmed' });
+    await expect(service.reject(order.sellerOrder,order.sellerUser,'other','reason')).rejects.toThrow();
+  });
+  it('rejects one seller only and refunds its allocation while the other continues', async () => {
+    const order = await makeOrder(true);
+    await pay();
+    const [other] = await scoped.query('SELECT id FROM seller_orders WHERE parent_order_id=$1 AND id<>$2', [order.parent,order.sellerOrder]);
+    const service = decisions();
+    await expect(service.reject(order.sellerOrder,order.sellerUser,'reject','  ')).rejects.toThrow();
+    const result = await service.reject(order.sellerOrder,order.sellerUser,'reject','No stock');
+    expect(await service.reject(order.sellerOrder,order.sellerUser,'reject','No stock')).toEqual(result);
+    await expect(service.reject(order.sellerOrder,order.sellerUser,'reject','Different')).rejects.toThrow();
+    const rows = await scoped.query('SELECT s.id,s.fulfillment_status,r.status FROM seller_orders s ' +
+      'JOIN inventory_reservations r ON r.seller_order_id=s.id WHERE s.parent_order_id=$1', [order.parent]);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: order.sellerOrder, fulfillment_status: 'cancelled', status: 'released' }),
+      expect.objectContaining({ id: other.id, fulfillment_status: 'awaiting_seller_confirmation', status: 'confirmed' }),
+    ]));
+    const adapter = new FixtureRefundProvider();
+    const refunds = new LateRefundService(scoped,new OutboxService(scoped),new RefundRegistry(adapter));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [refund] = await scoped.query('SELECT seller_order_id,reason FROM refunds WHERE parent_order_id=$1', [order.parent]);
+    expect(refund).toMatchObject({ seller_order_id: order.sellerOrder, reason: 'seller_rejected' });
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' " +
+      "WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    expect(await status(order.parent)).toMatchObject({ payment_status: 'partially_refunded' });
+    const [otherRow] = await scoped.query('SELECT s.user_id FROM seller_profiles s JOIN seller_orders o ON o.seller_profile_id=s.id WHERE o.id=$1', [other.id]);
+    expect((await service.accept(other.id,otherRow.user_id,'accept')).outcome).toBe('accepted');
+  });
+  it('serializes timeout against a late seller action and releases its reservation', async () => {
+    const order = await makeOrder();
+    await pay();
+    await sellerDue(order.sellerOrder);
+    const service = decisions();
+    const results = await Promise.allSettled([
+      service.accept(order.sellerOrder,order.sellerUser,'late'), service.timeout(order.sellerOrder), service.timeout(order.sellerOrder),
+    ]);
+    expect(results[0].status).toBe('rejected');
+    expect(results[1].status).toBe('fulfilled');
+    expect(results[2].status).toBe('fulfilled');
+    expect(await status(order.parent)).toMatchObject({ order_status: 'cancelled', seller_status: 'cancelled', reservation_status: 'released' });
+    const refunds = new LateRefundService(scoped,new OutboxService(scoped),new RefundRegistry(new FixtureRefundProvider(),false));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [refund] = await scoped.query('SELECT reason FROM refunds WHERE parent_order_id=$1', [order.parent]);
+    expect(refund.reason).toBe('seller_timeout');
+  });
+  it('allows a zero-value seller order after the paid allocation was refunded', async () => {
+    const order = await makeOrder(true,true);
+    await pay();
+    const service = decisions();
+    await service.reject(order.sellerOrder,order.sellerUser,'reject','Unavailable');
+    const refunds = new LateRefundService(scoped,new OutboxService(scoped),new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' " +
+      "WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    await refunds.runBatch('test',1);
+    const [parent] = await scoped.query('SELECT payment_status FROM parent_orders WHERE id=$1', [order.parent]);
+    expect(parent.payment_status).toBe('refunded');
+    const [other] = await scoped.query('SELECT s.id,p.user_id FROM seller_orders s JOIN seller_profiles p ON p.id=s.seller_profile_id ' +
+      'WHERE s.parent_order_id=$1 AND s.id<>$2', [order.parent,order.sellerOrder]);
+    expect((await service.reject(other.id,other.user_id,'reject-free','Unavailable')).outcome).toBe('cancelled');
+    const [reservation] = await scoped.query('SELECT status FROM inventory_reservations WHERE seller_order_id=$1', [other.id]);
+    expect(reservation.status).toBe('released');
   });
 });

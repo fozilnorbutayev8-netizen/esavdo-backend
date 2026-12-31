@@ -4,9 +4,10 @@ import { OutboxModule } from '../outbox/outbox.module.js';
 import { LateRefundService, RefundProviderRegistry, UnconfiguredRefundProviderRegistry } from '../payments/late-refund.service.js';
 import { OrdersModule } from './orders.module.js';
 import { PaymentExpiryService } from './payment-expiry.service.js';
+import { SellerDecisionModule } from './seller-decision.module.js';
 
 @Module({
-  imports: [InventoryReservationsModule, OrdersModule, OutboxModule],
+  imports: [InventoryReservationsModule, OrdersModule, OutboxModule, SellerDecisionModule],
   providers: [PaymentExpiryService, LateRefundService,
     { provide: RefundProviderRegistry, useClass: UnconfiguredRefundProviderRegistry }],
   exports: [PaymentExpiryService, LateRefundService, RefundProviderRegistry],

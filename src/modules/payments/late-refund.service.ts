@@ -40,7 +40,7 @@ type RefundRow = {
   attempt_status: string; provider_transaction_id: string | null; status: string;
 };
 
-/** Handles only full, late captures. Other refund policies require separate commands. */
+/** Handles full late captures and full seller-order cancellations. */
 @Injectable()
 export class LateRefundService {
   constructor(private readonly db: DataSource, private readonly outbox: OutboxService,
@@ -50,12 +50,14 @@ export class LateRefundService {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError('Invalid refund batch size');
     let claimed = 0, errors = 0;
     for (let i=0; i<limit; i++) {
-      const types = this.providers.configured ? ['payment.refund_required','refund.execute'] : ['payment.refund_required'];
+      const types = this.providers.configured
+        ? ['payment.refund_required','seller.refund_required','refund.execute'] : ['payment.refund_required','seller.refund_required'];
       const [lease] = await this.outbox.claim(owner,1,60,types);
       if (!lease) break;
       claimed++;
       try {
         if (lease.event_type === 'payment.refund_required') await this.create(lease);
+        else if (lease.event_type === 'seller.refund_required') await this.createSeller(lease);
         else await this.execute(lease);
       } catch { errors++; }
     }
@@ -97,26 +99,63 @@ export class LateRefundService {
       }
       for (const a of allocations) {
         if (BigInt(a.total_amount) === 0n) continue;
-        const key = 'late:' + paymentId + ':' + a.seller_order_id;
-        const [refund] = await m.query(`INSERT INTO refunds
-          (parent_order_id,seller_order_id,seller_profile_id,payment_attempt_id,currency,amount,idempotency_key,reason)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,'late_payment') ON CONFLICT (payment_attempt_id,seller_order_id)
-          DO NOTHING RETURNING id`, [parent.id,a.seller_order_id,a.seller_profile_id,paymentId,a.currency,a.total_amount,key]
-        ) as Array<{ id: string }>;
-        if (!refund) continue;
-        await m.query(`INSERT INTO refund_items (refund_id,seller_order_id,order_item_id,product_id,variant_id,quantity,amount)
-          SELECT $1,seller_order_id,id,product_id,variant_id,quantity,net_line_amount FROM order_items
-          WHERE seller_order_id=$2`, [refund.id,a.seller_order_id]);
-        await m.query('INSERT INTO refund_attempts (refund_id,payment_attempt_id,provider,provider_idempotency_key) VALUES ($1,$2,$3,$4)',
-          [refund.id,paymentId,payment.provider,'refund:' + refund.id]);
-        await this.outbox.enqueue(m,{ eventType: 'refund.execute', aggregateType: 'parent_order', aggregateId: parent.id,
-          aggregateVersion: 1, idempotencyKey: 'refund:execute:' + refund.id, payload: { referenceId: refund.id } });
+        await this.queueAllocation(m,parent.id,paymentId,payment.provider,a,'late_payment');
       }
       if (BigInt(payment.amount) === 0n) {
         await m.query("UPDATE parent_orders SET payment_status='refunded',version=version+1,updated_at=clock_timestamp() WHERE id=$1", [parent.id]);
       }
       await this.outbox.finish(m,lease,{ status: 'processed' });
     });
+  }
+
+  private async createSeller(lease: OutboxLease) {
+    const sellerId = lease.payload?.referenceId;
+    if (lease.aggregate_type !== 'parent_order' || !sellerId || !isUUID(sellerId)) {
+      await this.db.transaction((m) => this.outbox.finish(m,lease,{ status: 'dead_letter', errorCategory: 'invalid_refund_event' }));
+      return;
+    }
+    await this.db.transaction('READ COMMITTED', async (m) => {
+      const [parent] = await m.query('SELECT payment_status,paid_at FROM parent_orders WHERE id=$1 FOR UPDATE',
+        [lease.aggregate_id]) as Array<{ payment_status: string; paid_at: Date | null }>;
+      const [seller] = await m.query('SELECT fulfillment_status,rejected_at,action_reason FROM seller_orders ' +
+        'WHERE id=$1 AND parent_order_id=$2 FOR UPDATE', [sellerId,lease.aggregate_id]) as Array<{
+          fulfillment_status: string; rejected_at: Date | null; action_reason: string | null;
+        }>;
+      if (!parent?.paid_at || !['paid','partially_refunded','refunded'].includes(parent.payment_status) ||
+        seller?.fulfillment_status !== 'cancelled' || (!seller.rejected_at && seller.action_reason !== 'seller_timeout')) {
+        throw new ConflictException('Cancelled paid seller order is required');
+      }
+      const [a] = await m.query(`SELECT a.seller_order_id,a.seller_profile_id,a.total_amount,a.currency,a.items_amount,
+        p.id AS payment_id,p.provider,
+        (SELECT coalesce(sum(i.net_line_amount),0) FROM order_items i WHERE i.seller_order_id=a.seller_order_id) AS snapshot_items,
+        (SELECT count(*) FROM order_items i WHERE i.seller_order_id=a.seller_order_id) AS item_count
+        FROM payment_allocations a JOIN payment_attempts p ON p.id=a.payment_attempt_id
+        WHERE a.parent_order_id=$1 AND a.seller_order_id=$2 AND p.status='succeeded' AND p.result_category='confirmed'
+        FOR UPDATE OF p`, [lease.aggregate_id,sellerId]) as Array<Allocation & { payment_id: string; provider: string }>;
+      if (!a || a.item_count === '0' || a.items_amount !== a.snapshot_items) throw new ConflictException('Seller allocation mismatch');
+      if (BigInt(a.total_amount) > 0n) {
+        await this.queueAllocation(m,lease.aggregate_id,a.payment_id,a.provider,a,seller.rejected_at ? 'seller_rejected' : 'seller_timeout');
+      }
+      await this.outbox.finish(m,lease,{ status: 'processed' });
+    });
+  }
+
+  private async queueAllocation(m: EntityManager, parentId: string, paymentId: string, provider: string,
+    a: Allocation, reason: 'late_payment' | 'seller_rejected' | 'seller_timeout') {
+        const key = reason + ':' + paymentId + ':' + a.seller_order_id;
+        const [refund] = await m.query(`INSERT INTO refunds
+          (parent_order_id,seller_order_id,seller_profile_id,payment_attempt_id,currency,amount,idempotency_key,reason)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (payment_attempt_id,seller_order_id)
+          DO NOTHING RETURNING id`, [parentId,a.seller_order_id,a.seller_profile_id,paymentId,a.currency,a.total_amount,key,reason]
+        ) as Array<{ id: string }>;
+        if (!refund) return;
+        await m.query(`INSERT INTO refund_items (refund_id,seller_order_id,order_item_id,product_id,variant_id,quantity,amount)
+          SELECT $1,seller_order_id,id,product_id,variant_id,quantity,net_line_amount FROM order_items
+          WHERE seller_order_id=$2`, [refund.id,a.seller_order_id]);
+        await m.query('INSERT INTO refund_attempts (refund_id,payment_attempt_id,provider,provider_idempotency_key) VALUES ($1,$2,$3,$4)',
+          [refund.id,paymentId,provider,'refund:' + refund.id]);
+        await this.outbox.enqueue(m,{ eventType: 'refund.execute', aggregateType: 'parent_order', aggregateId: parentId,
+          aggregateVersion: 1, idempotencyKey: 'refund:execute:' + refund.id, payload: { referenceId: refund.id } });
   }
 
   private async execute(lease: OutboxLease) {
@@ -175,11 +214,16 @@ export class LateRefundService {
         await m.query("UPDATE refund_attempts SET status='succeeded',provider_refund_id=$2,updated_at=clock_timestamp() WHERE id=$1",
           [row.attempt_id,verified.providerRefundId]);
         await m.query("UPDATE refunds SET status='succeeded',updated_at=clock_timestamp() WHERE id=$1", [row.id]);
-        const [remaining] = await m.query("SELECT count(*) AS n FROM refunds WHERE payment_attempt_id=$1 AND status<>'succeeded'",
-          [row.payment_attempt_id]) as Array<{ n: string }>;
-        if (remaining.n === '0') {
+        const [totals] = await m.query(`SELECT p.amount,coalesce(sum(r.amount) FILTER (WHERE r.status='succeeded'),0) AS refunded
+          FROM payment_attempts p LEFT JOIN refunds r ON r.payment_attempt_id=p.id WHERE p.id=$1 GROUP BY p.id`,
+        [row.payment_attempt_id]) as Array<{ amount: string; refunded: string }>;
+        if (BigInt(totals.refunded) > BigInt(totals.amount)) throw new ConflictException('Refund exceeds capture');
+        if (totals.refunded === totals.amount) {
           await m.query("UPDATE parent_orders SET payment_status='refunded',version=version+1,updated_at=clock_timestamp() " +
-            "WHERE id=$1 AND payment_status='reconciliation_required'", [row.parent_order_id]);
+            "WHERE id=$1 AND payment_status IN ('paid','partially_refunded','reconciliation_required')", [row.parent_order_id]);
+        } else {
+          await m.query("UPDATE parent_orders SET payment_status='partially_refunded',version=version+1,updated_at=clock_timestamp() " +
+            "WHERE id=$1 AND payment_status='paid'", [row.parent_order_id]);
         }
         await this.outbox.finish(m,lease,{ status: 'processed' });
       } else if (verified.kind === 'failed') {

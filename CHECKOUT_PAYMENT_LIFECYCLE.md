@@ -15,8 +15,9 @@ provider I/O. Recovery and ambiguous responses use read-only lookup. Failed
 or exhausted refunds require manual reconciliation. The parent is marked
 refunded only after all seller refunds succeed.
 
-This flow covers full late captures. General returns, seller rejection and
-partial refunds require their own policies and commands.
+This flow covers full late captures and full seller-order rejection or timeout
+refunds. General returns and item-level partial refunds require their own
+policies and commands. See `SELLER_ORDER_DECISIONS.md`.
 
 ## Running
 

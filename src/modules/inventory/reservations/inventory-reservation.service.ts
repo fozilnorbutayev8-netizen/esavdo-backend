@@ -285,6 +285,12 @@ export class InventoryReservationService {
     const selected = request.type === 'release' || request.type === 'consume'
       ? scope.lockedItems.filter((i) => i.id === request.allocationId) : scope.lockedItems;
     if (!selected.length) return conflict('Rezerv qatori topilmadi');
+    if ((request.type === 'release' || request.type === 'consume') && scope.parent.payment_status === 'refunded' && scope.parent.paid_on_time) {
+      const zero = await manager.query(`SELECT 1 FROM payment_allocations a JOIN payment_attempts p ON p.id=a.payment_attempt_id
+        WHERE a.parent_order_id=$1 AND a.seller_order_id=$2 AND a.total_amount=0 AND p.status='succeeded'`,
+      [request.parentOrderId,selected[0].seller_order_id]) as unknown[];
+      if (!zero.length) return conflict('Qaytarilgan buyurtma rezervi yaroqsiz');
+    }
     const changes: Array<{ old: Item; next: Item; event: ReservationEventType }> = [];
     for (const item of selected) {
       let next = { ...item };
@@ -297,7 +303,8 @@ export class InventoryReservationService {
         next.released_quantity += item.remaining_quantity; next.remaining_quantity = 0; next.status = 'expired'; event = 'expired';
       } else {
         if (item.remaining_quantity < request.quantity || !['confirmed','partially_settled'].includes(item.status) ||
-          scope.parent.payment_status !== 'paid') return conflict('Rezerv miqdori yoki holati yaroqsiz');
+          !(['paid','partially_refunded'].includes(scope.parent.payment_status) ||
+            (scope.parent.payment_status === 'refunded' && scope.parent.paid_on_time))) return conflict('Rezerv miqdori yoki holati yaroqsiz');
         if (request.type === 'consume') {
           const order = scope.orders.find((o) => o.id === item.seller_order_id);
           if (!order || !['confirmed','preparing','ready_to_ship','partially_shipped','shipped'].includes(order.fulfillment_status)) {
