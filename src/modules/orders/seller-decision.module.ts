@@ -6,10 +6,15 @@ import { SellerOrderDecisionService } from './seller-order-decision.service.js';
 import { SellerPreparationPolicy, SellerPreparationSettingsService } from './seller-preparation.policy.js';
 import { SellerPreparationService } from './seller-preparation.service.js';
 import { ShipmentAllocationService } from './shipment-allocation.service.js';
+import { CompletionClearance, DeliveryEvidenceReader, ShipmentDeliveryService, UnconfiguredCompletionClearance,
+  UnconfiguredDeliveryEvidenceReader } from './shipment-delivery.service.js';
 
 @Module({
   imports: [InventoryReservationsModule, OrdersModule, OutboxModule],
-  providers: [SellerOrderDecisionService, SellerPreparationPolicy, SellerPreparationSettingsService, SellerPreparationService, ShipmentAllocationService],
-  exports: [SellerOrderDecisionService, SellerPreparationService, SellerPreparationSettingsService, ShipmentAllocationService],
+  providers: [SellerOrderDecisionService, SellerPreparationPolicy, SellerPreparationSettingsService, SellerPreparationService, ShipmentAllocationService,
+    ShipmentDeliveryService, { provide: DeliveryEvidenceReader, useClass: UnconfiguredDeliveryEvidenceReader },
+    { provide: CompletionClearance, useClass: UnconfiguredCompletionClearance }],
+  exports: [SellerOrderDecisionService, SellerPreparationService, SellerPreparationSettingsService, ShipmentAllocationService,
+    ShipmentDeliveryService],
 })
 export class SellerDecisionModule {}

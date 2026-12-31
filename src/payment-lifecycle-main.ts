@@ -6,6 +6,7 @@ import { PaymentExpiryService } from './modules/orders/payment-expiry.service.js
 import { LateRefundService } from './modules/payments/late-refund.service.js';
 import { SellerOrderDecisionService } from './modules/orders/seller-order-decision.service.js';
 import { ShipmentAllocationService } from './modules/orders/shipment-allocation.service.js';
+import { ShipmentDeliveryService } from './modules/orders/shipment-delivery.service.js';
 
 async function main() {
   const app = await NestFactory.createApplicationContext(PaymentWorkerRootModule, { logger: ['error','warn','log'] });
@@ -19,13 +20,15 @@ async function main() {
     const refunds = app.get(LateRefundService);
     const sellers = app.get(SellerOrderDecisionService);
     const shipments = app.get(ShipmentAllocationService);
+    const deliveries = app.get(ShipmentDeliveryService);
     const owner = 'lifecycle-' + randomUUID();
     while (!stopping) {
       const expired = await expiry.runBatch(owner);
       const decisions = await sellers.runTimeoutBatch();
       const assignments = await shipments.expireAssignments();
+      const completion = await deliveries.completeDue();
       const refund = await refunds.runBatch(owner,1);
-      if (expired.errors || decisions.errors || assignments.errors || refund.errors) log.warn('Lifecycle batch had recoverable errors');
+      if (expired.errors || decisions.errors || assignments.errors || completion.errors || refund.errors) log.warn('Lifecycle batch had recoverable errors');
       if (!stopping) await new Promise<void>((resolve) => setTimeout(resolve,1000));
     }
   } finally {

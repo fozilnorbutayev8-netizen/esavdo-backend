@@ -13,6 +13,7 @@ import { AllowSellerCancellationRefunds1796330000000 } from '../src/database/mig
 import { CreateSellerDecisionAudit1796340000000 } from '../src/database/migrations/1796340000000-CreateSellerDecisionAudit.js';
 import { CreateSellerPreparation1796350000000 } from '../src/database/migrations/1796350000000-CreateSellerPreparation.js';
 import { CreateShipmentAllocation1796360000000 } from '../src/database/migrations/1796360000000-CreateShipmentAllocation.js';
+import { AddShipmentDelivery1796370000000 } from '../src/database/migrations/1796370000000-AddShipmentDelivery.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -24,6 +25,9 @@ import { PaymentExpiryService } from '../src/modules/orders/payment-expiry.servi
 import { SellerOrderDecisionService } from '../src/modules/orders/seller-order-decision.service.js';
 import { SellerPreparationService } from '../src/modules/orders/seller-preparation.service.js';
 import { ShipmentAllocationService } from '../src/modules/orders/shipment-allocation.service.js';
+import { CompletionClearance, DeliveryEvidenceReader, ShipmentDeliveryService, UnconfiguredCompletionClearance,
+  UnconfiguredDeliveryEvidenceReader } from '../src/modules/orders/shipment-delivery.service.js';
+import type { DeliveryEvidence } from '../src/modules/orders/shipment-delivery.service.js';
 import { SellerPreparationPolicy, SellerPreparationSettingsService } from '../src/modules/orders/seller-preparation.policy.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
@@ -65,6 +69,18 @@ class FixtureQuotePolicy extends QuoteCalculationPolicy {
       }),
     };
   }
+}
+
+class FixtureDeliveryEvidence extends DeliveryEvidenceReader {
+  readonly proofs = new Map<string, DeliveryEvidence>();
+  async confirmed(_shipmentId: string, reference: string): Promise<DeliveryEvidence | null> {
+    return this.proofs.get(reference) ?? null;
+  }
+}
+
+class FixtureCompletionClearance extends CompletionClearance {
+  clear = false;
+  async isClear(): Promise<boolean> { return this.clear; }
 }
 
 describe('Payment worker', () => {
@@ -109,7 +125,10 @@ describe('Payment worker', () => {
         new CreateInventoryReservations1796290000000(), new CreatePaymentAndOutboxFoundation1796300000000(),
         new AddCheckoutQuotePolicySnapshot1796310000000(), new CreateLatePaymentRefunds1796320000000(),
         new AllowSellerCancellationRefunds1796330000000(), new CreateSellerDecisionAudit1796340000000(),
-        new CreateSellerPreparation1796350000000(), new CreateShipmentAllocation1796360000000()]) await migration.up(runner);
+        new CreateSellerPreparation1796350000000(), new CreateShipmentAllocation1796360000000(),
+        new AddShipmentDelivery1796370000000()]) await migration.up(runner);
+      await new AddShipmentDelivery1796370000000().down(runner);
+      await new AddShipmentDelivery1796370000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -682,5 +701,55 @@ describe('Payment worker', () => {
     const history = await scoped.query('SELECT courier_reference,status FROM courier_assignments WHERE shipment_id=$1 ORDER BY created_at,id', [shipment.id]);
     expect(history).toEqual([{ courier_reference: 'first', status: 'rejected' },
       { courier_reference: 'second', status: 'expired' },{ courier_reference: 'third', status: 'assigned' }]);
+  });
+  it('confirms split deliveries and completes only after the waiting period and clearance', async () => {
+    const order = await makeOrder(false,false,false,true);
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const rows = await scoped.query('SELECT id FROM shipments WHERE seller_order_id=$1 ORDER BY id', [order.sellerOrder]);
+    const evidence = new FixtureDeliveryEvidence();
+    const clearance = new FixtureCompletionClearance();
+    const delivery = new ShipmentDeliveryService(scoped,new OrderProjectionService(),new OutboxService(scoped),evidence,clearance);
+    const unavailable = new ShipmentDeliveryService(scoped,new OrderProjectionService(),new OutboxService(scoped),
+      new UnconfiguredDeliveryEvidenceReader(),new UnconfiguredCompletionClearance());
+    const refs = rows.map((r: { id: string }) => 'proof-' + r.id);
+    for (let i=0; i<rows.length; i++) evidence.proofs.set(refs[i],{ shipmentId: rows[i].id, reference: refs[i], kind: 'buyer_confirmation' });
+    await expect(delivery.markInTransit(rows[0].id)).rejects.toThrow();
+    await expect(delivery.confirm(rows[0].id,refs[0])).rejects.toThrow();
+    await plans.pickup(rows[0].id);
+    await expect(unavailable.confirm(rows[0].id,refs[0])).rejects.toThrow();
+    await expect(delivery.confirm(rows[0].id,refs[1])).rejects.toThrow();
+    await delivery.markInTransit(rows[0].id);
+    await delivery.markInTransit(rows[0].id);
+    await Promise.all([delivery.confirm(rows[0].id,refs[0]),delivery.confirm(rows[0].id,refs[0])]);
+    await plans.pickup(rows[1].id);
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'partially_delivered' });
+    evidence.proofs.set(refs[1],{ shipmentId: rows[1].id, reference: refs[1], kind: 'admin_alternative' });
+    await delivery.confirm(rows[1].id,refs[1]);
+    await plans.pickup(rows[0].id);
+    await expect(committed((m) => new AddShipmentDelivery1796370000000().down(m.queryRunner!))).rejects.toThrow('Delivery history exists');
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'delivered' });
+    const [item] = await scoped.query('SELECT shipped_not_delivered_quantity,delivered_pending_completion_quantity,completed_quantity FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    expect(item).toMatchObject({ shipped_not_delivered_quantity: 0, delivered_pending_completion_quantity: 2, completed_quantity: 0 });
+    expect(await delivery.completeDue()).toEqual({ completed: 0, blocked: 0, errors: 0 });
+    await committed(async (m) => {
+      await m.query('ALTER TABLE shipments DISABLE TRIGGER protect_shipment');
+      await m.query("UPDATE shipments SET delivered_at=clock_timestamp()-interval '4 days' WHERE seller_order_id=$1", [order.sellerOrder]);
+      await m.query('ALTER TABLE shipments ENABLE TRIGGER protect_shipment');
+    });
+    expect(await unavailable.completeDue()).toEqual({ completed: 0, blocked: 1, errors: 0 });
+    expect(await delivery.completeDue()).toEqual({ completed: 0, blocked: 1, errors: 0 });
+    clearance.clear = true;
+    expect(await delivery.completeDue()).toEqual({ completed: 1, blocked: 0, errors: 0 });
+    expect(await delivery.completeDue()).toEqual({ completed: 0, blocked: 0, errors: 0 });
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'completed', order_status: 'completed' });
+    const [done] = await scoped.query('SELECT delivered_pending_completion_quantity,completed_quantity FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    expect(done).toMatchObject({ delivered_pending_completion_quantity: 0, completed_quantity: 2 });
+    const [audit] = await scoped.query('SELECT count(*) AS n FROM shipment_delivery_evidence WHERE shipment_id=ANY($1::uuid[])', [rows.map((r: { id: string }) => r.id)]);
+    expect(audit.n).toBe('2');
   });
 });

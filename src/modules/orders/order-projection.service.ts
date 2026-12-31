@@ -77,6 +77,19 @@ export class OrderProjectionService {
     return projection;
   }
 
+  /** Project shipment progress from the mutually exclusive order-item quantity buckets. */
+  async recomputeShipmentProgress(manager: EntityManager, sellerId: string): Promise<void> {
+    this.requireTransaction(manager);
+    const [totals] = await manager.query(`SELECT coalesce(sum(remaining_unshipped_quantity),0) AS remaining,
+      coalesce(sum(shipped_not_delivered_quantity),0) AS shipping,
+      coalesce(sum(delivered_pending_completion_quantity+completed_quantity),0) AS delivered
+      FROM order_items WHERE seller_order_id=$1`, [sellerId]) as Array<{ remaining: string; shipping: string; delivered: string }>;
+    const status = BigInt(totals.remaining) > 0n ? 'partially_shipped'
+      : BigInt(totals.shipping) === 0n ? 'delivered' : BigInt(totals.delivered) > 0n ? 'partially_delivered' : 'shipped';
+    await manager.query(`UPDATE seller_orders SET fulfillment_status=$2,version=version+1,updated_at=clock_timestamp()
+      WHERE id=$1 AND fulfillment_status IS DISTINCT FROM $2`, [sellerId,status]);
+  }
+
   /** Verify immutable order snapshots against the accepted quote before checkout commits. */
   async verifyOrderAmounts(manager: EntityManager, parentId: string): Promise<void> {
     this.requireTransaction(manager);

@@ -151,7 +151,7 @@ export class ShipmentAllocationService {
           correlationId: shipmentId }));
       }
       const s = await this.lock(m,shipmentId);
-      if (s.status === 'picked_up') return;
+      if (['picked_up','in_transit','delivered'].includes(s.status)) return;
       if ((s.delivery_mode === 'marketplace_courier' && (s.status !== 'accepted' || !s.live)) ||
         (s.delivery_mode === 'seller_delivery' && s.status !== 'pending')) throw new ConflictException('Shipment cannot be picked up');
       const [order] = await m.query('SELECT fulfillment_status FROM seller_orders WHERE id=$1', [s.seller_order_id]) as Array<{ fulfillment_status: string }>;
@@ -163,10 +163,7 @@ export class ShipmentAllocationService {
           RETURNING id) SELECT id FROM changed`, [item.order_item_id,item.quantity]) as unknown[];
         if (!changed.length) throw new ConflictException('Shipment quantity exceeds remaining quantity');
       }
-      await m.query(`UPDATE seller_orders SET fulfillment_status=CASE WHEN EXISTS (
-        SELECT 1 FROM order_items WHERE seller_order_id=$1 AND remaining_unshipped_quantity>0)
-        THEN 'partially_shipped' ELSE 'shipped' END,version=version+1,updated_at=clock_timestamp() WHERE id=$1`,
-      [s.seller_order_id]);
+      await this.projection.recomputeShipmentProgress(m,s.seller_order_id);
       await m.query("UPDATE shipments SET status='picked_up',picked_up_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1", [s.id]);
       if (s.delivery_mode === 'marketplace_courier') {
         await m.query("UPDATE courier_assignments SET status='picked_up',updated_at=clock_timestamp() WHERE shipment_id=$1 AND status='accepted'", [s.id]);
