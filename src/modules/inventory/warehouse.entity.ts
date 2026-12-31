@@ -1,11 +1,12 @@
 import {
   Check, Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne,
-  PrimaryGeneratedColumn, RelationId, UpdateDateColumn,
+  PrimaryGeneratedColumn, RelationId, Unique, UpdateDateColumn,
 } from 'typeorm';
 import type { Relation } from 'typeorm';
 import { SellerProfile } from '../sellers/seller-profile.entity.js';
 
 @Entity('warehouses')
+@Unique('UQ_warehouses_id_seller_id', ['id', 'seller'])
 @Index('IDX_warehouses_seller_active_priority', ['seller', 'isActive', 'priority'])
 @Check('CHK_warehouses_coordinates_pair', '("latitude" IS NULL) = ("longitude" IS NULL)')
 @Check('CHK_warehouses_latitude', '"latitude" BETWEEN -90 AND 90')

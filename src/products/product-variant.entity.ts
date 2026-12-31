@@ -1,11 +1,12 @@
 import {
   Check, Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne,
-  PrimaryGeneratedColumn, RelationId, UpdateDateColumn,
+  PrimaryGeneratedColumn, RelationId, Unique, UpdateDateColumn,
 } from 'typeorm';
 import type { Relation } from 'typeorm';
 import { Product } from './product.entity.js';
 
 @Entity('product_variants')
+@Unique('UQ_product_variants_id_product_id', ['id', 'product'])
 @Index('UQ_product_variants_sku', ['sku'], { unique: true })
 @Index('UQ_product_variants_one_default', ['product'], { unique: true, where: '"is_default" = true' })
 @Index('IDX_product_variants_product_active', ['product', 'isArchived'])

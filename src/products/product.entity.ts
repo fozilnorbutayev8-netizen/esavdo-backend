@@ -1,6 +1,6 @@
 import {
   Check, Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne,
-  OneToMany, PrimaryGeneratedColumn, RelationId, UpdateDateColumn,
+  OneToMany, PrimaryGeneratedColumn, RelationId, Unique, UpdateDateColumn,
 } from 'typeorm';
 import type { Relation } from 'typeorm';
 import { SellerProfile } from '../modules/sellers/seller-profile.entity.js';
@@ -19,6 +19,7 @@ export enum ProductStatus {
 }
 
 @Entity('products')
+@Unique('UQ_products_id_seller_id', ['id', 'seller'])
 @Index('IDX_products_seller_status', ['seller', 'status'])
 @Index('IDX_products_category_status', ['category', 'status'])
 @Check('CHK_products_name_not_blank', 'length(trim("name")) > 0')
