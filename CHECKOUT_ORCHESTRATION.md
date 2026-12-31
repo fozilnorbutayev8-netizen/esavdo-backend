@@ -20,15 +20,15 @@ transaction. A changed command with the same key conflicts.
   Reserve any policy-limited resources in that same transaction where required.
   It must supply approved order numbers, payment provider, and immutable
   snapshots. Never call a provider or routing service while holding locks.
-- A non-null tax requires full selection because the quote currently stores
-  only aggregate tax. Partial taxed checkout requires additional evidence.
+- Tax and totals are calculated for the quote's selected items. Checkout
+  requires the same selection and revalidates the aggregate tax.
 - The internal key syntax is 1–255 ASCII letters, digits, or : . _ / -.
   The request digest uses SHA-256 over the versioned canonical command and
   persisted evidence hashes. Confirm the public API and retention policy before
   exposing it.
-- The default policy rejects checkout. No checkout HTTP route, quote creation
-  endpoint, payment provider adapter, dispatch worker or deployment is enabled
-  by this module.
+- The default policy rejects checkout. This module provides no checkout HTTP
+  route, payment provider adapter or dispatch worker. Quote routes are provided
+  separately by CheckoutQuoteApiModule.
 
 Run the isolated PostgreSQL suite with npm run test:cart:pg. The checkout
 integration tests use a test-only policy and do not establish production policy

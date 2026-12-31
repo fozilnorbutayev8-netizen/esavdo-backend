@@ -65,6 +65,9 @@ export class CheckoutOrchestrationService {
         [buyer, key, requestHash, parentId],
       ) as Array<{ id: string }>;
       if (!claim) return { conflictHash: requestHash } as const;
+      const quotePolicy = quote.policy_snapshot as { selectedCartItemIds?: string[] } | null;
+      if (!Array.isArray(quotePolicy?.selectedCartItemIds) ||
+        !isDeepStrictEqual([...quotePolicy.selectedCartItemIds].sort(), selectedIds)) return stale();
       await this.requireLiveQuote(manager, quoteId);
       const items = await manager.query(
         'SELECT q.*,c.selected FROM checkout_quote_items q JOIN checkout_consent_items c ON c.quote_item_id=q.id ' +
@@ -120,6 +123,10 @@ export class CheckoutOrchestrationService {
         const lines = selected.filter((i) => i.seller_profile_id === sellerId);
         const delivery = sum(shipments.filter((s) => s.seller_profile_id === sellerId).map((s) => s.delivery_fee));
         const seller = policy.sellers.get(sellerId);
+        const evidence = quote.policy_snapshot as { sellerPolicies?: Record<string, { commissionRateBps: number; commissionPolicyVersion: string }> };
+        const commission = evidence.sellerPolicies?.[sellerId];
+        if (!commission || !seller || commission.commissionRateBps !== seller.commissionRateBps ||
+          commission.commissionPolicyVersion !== seller.commissionPolicyVersion) return stale();
         if (!seller || !seller.orderNumber?.trim() || !seller.commissionPolicyVersion?.trim() ||
           !Number.isInteger(seller.commissionRateBps) || seller.commissionRateBps < 0 || seller.commissionRateBps > 10000 ||
           (seller.taxAmount !== null && !/^\d+$/.test(seller.taxAmount))) return stale();
@@ -134,14 +141,11 @@ export class CheckoutOrchestrationService {
       const taxes = groups.map((g) => g.seller.taxAmount);
       if (taxes.some((t) => t === null) && taxes.some((t) => t !== null)) return stale();
       const tax = taxes.every((t) => t === null) ? null : sum(taxes as string[]);
-      // A quote has only an aggregate tax snapshot. Partial selection with tax
-      // needs a future per-line tax evidence model before it can be accepted.
-      if (tax !== null && (selected.length !== items.length || tax !== quote.tax_amount)) return stale();
-      if (tax === null && quote.tax_amount !== null) return stale();
+      if (tax !== quote.tax_amount) return stale();
       await this.requireLiveQuote(manager, quoteId);
       const total = sum([itemsAmount, delivery, tax ?? '0']);
-      if (selected.length === items.length && (itemsAmount !== quote.items_subtotal_amount ||
-        discount !== quote.discount_amount || delivery !== quote.delivery_amount || total !== quote.grand_total_amount)) return stale();
+      if (itemsAmount !== quote.items_subtotal_amount || discount !== quote.discount_amount ||
+        delivery !== quote.delivery_amount || total !== quote.grand_total_amount) return stale();
       await manager.query(
         'INSERT INTO parent_orders (id,public_order_number,buyer_user_id,checkout_claim_id,currency,items_subtotal_amount,' +
         'discount_amount,delivery_amount,tax_amount,grand_total_amount,accepted_quote_id,accepted_consent_id,' +

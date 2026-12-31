@@ -1,6 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import type { DataSource, QueryRunner } from 'typeorm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AddCheckoutQuotePolicySnapshot1796310000000 } from '../src/database/migrations/1796310000000-AddCheckoutQuotePolicySnapshot.js';
 import { AddCheckoutScopedTargets1796250000000 } from '../src/database/migrations/1796250000000-AddCheckoutScopedTargets.js';
 import { CreateCheckoutQuoteEvidence1796260000000 } from '../src/database/migrations/1796260000000-CreateCheckoutQuoteEvidence.js';
 import { CHECKOUT_EVIDENCE_ENTITIES } from '../src/modules/checkout/quote-evidence.entity.js';
@@ -25,6 +26,7 @@ describe('Checkout M2 quote evidence', () => {
       }
       await new AddCheckoutScopedTargets1796250000000().up(runner);
       await migration.up(runner);
+      await new AddCheckoutQuotePolicySnapshot1796310000000().up(runner);
       await work(runner);
     } finally {
       if (runner.isTransactionActive) await runner.rollbackTransaction();
@@ -124,6 +126,7 @@ describe('Checkout M2 quote evidence', () => {
       await migration.down(runner);
       expect(await runner.query("SELECT to_regclass(current_schema() || '.checkout_quotes') AS name")).toEqual([{ name: null }]);
       await migration.up(runner);
+      await new AddCheckoutQuotePolicySnapshot1796310000000().up(runner);
       const s = await seed(runner);
       await runner.query(`INSERT INTO checkout_consents (id,quote_id,buyer_user_id,quote_hash,consent_hash,accepted_shipment_plan)
         VALUES ($1,$2,$3,$4,'consent','{}')`, [s.consent, s.quote, s.buyer, `hash-${s.quote}`]);

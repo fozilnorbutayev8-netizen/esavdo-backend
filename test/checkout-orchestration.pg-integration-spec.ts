@@ -7,6 +7,7 @@ import { CreateCheckoutQuoteEvidence1796260000000 } from '../src/database/migrat
 import { CreateCheckoutClaimsAndParentOrders1796270000000 } from '../src/database/migrations/1796270000000-CreateCheckoutClaimsAndParentOrders.js';
 import { CreateSellerOrdersAndOrderItems1796280000000 } from '../src/database/migrations/1796280000000-CreateSellerOrdersAndOrderItems.js';
 import { CreateInventoryReservations1796290000000 } from '../src/database/migrations/1796290000000-CreateInventoryReservations.js';
+import { AddCheckoutQuotePolicySnapshot1796310000000 } from '../src/database/migrations/1796310000000-AddCheckoutQuotePolicySnapshot.js';
 import { CreatePaymentAndOutboxFoundation1796300000000 } from '../src/database/migrations/1796300000000-CreatePaymentAndOutboxFoundation.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
@@ -80,7 +81,7 @@ describe('Checkout orchestration', () => {
       for (const migration of [
         new AddCheckoutScopedTargets1796250000000(), new CreateCheckoutQuoteEvidence1796260000000(),
         new CreateCheckoutClaimsAndParentOrders1796270000000(), new CreateSellerOrdersAndOrderItems1796280000000(),
-        new CreateInventoryReservations1796290000000(), new CreatePaymentAndOutboxFoundation1796300000000(),
+        new CreateInventoryReservations1796290000000(), new CreatePaymentAndOutboxFoundation1796300000000(), new AddCheckoutQuotePolicySnapshot1796310000000(),
       ]) await migration.up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
@@ -117,9 +118,11 @@ describe('Checkout orchestration', () => {
         await m.query('INSERT INTO cart_items (id,cart_id,variant_id,quantity) VALUES ($1,$2,$3,2)', [l.id,cart,l.variant_id]);
       }
       await m.query('INSERT INTO checkout_quotes (id,buyer_user_id,cart_fingerprint,currency,calculation_version,payload_hash,' +
-        'delivery_address_snapshot,items_subtotal_amount,discount_amount,delivery_amount,grand_total_amount,expires_at) ' +
-        "VALUES ($1,$2,$3,'UZS','test','quote-hash','{}',555,45,15,570,now()+interval '10 minutes')",
-      [quote,buyer,checkoutCartFingerprint(lines)]);
+        'delivery_address_snapshot,policy_snapshot,items_subtotal_amount,discount_amount,delivery_amount,grand_total_amount,expires_at) ' +
+        "VALUES ($1,$2,$3,'UZS','test','quote-hash','{}',$4::jsonb,370,30,10,380,now()+interval '10 minutes')",
+      [quote,buyer,checkoutCartFingerprint(lines),JSON.stringify({ version: 'test', sellerPolicies:
+        Object.fromEntries(lines.map((l) => [l.seller, { commissionRateBps: 500, commissionPolicyVersion: 'test' }])),
+        selectedCartItemIds: lines.slice(0,2).map((l) => l.id).sort() })]);
       for (const l of lines) {
         await m.query('INSERT INTO checkout_quote_items (id,quote_id,buyer_user_id,cart_item_id,product_id,variant_id,seller_profile_id,' +
           'requested_quantity,is_available,product_name_snapshot,variant_name_snapshot,sku_snapshot,attributes_snapshot,current_unit_price,' +
@@ -188,6 +191,20 @@ describe('Checkout orchestration', () => {
     const fixture = await seed();
     await expect(makeService(new UnconfiguredCheckoutPolicy()).checkout(fixture.command)).rejects.toBeInstanceOf(ServiceUnavailableException);
     await expect(service.checkout({ ...fixture.command, buyerUserId: randomUUID() })).rejects.toThrow();
+    expect(await counts(fixture.buyer)).toEqual({ claims: 0, orders: 0, attempts: 0, reservations: 0, events: 0, cart: 3 });
+  });
+  it('rejects a changed commission or a selection that differs from the quote', async () => {
+    class ChangedCommission extends FixturePolicy {
+      async revalidate(m: EntityManager, input: CheckoutPolicyInput) {
+        const current = await super.revalidate(m, input);
+        current.sellers.get(input.items[0].seller_profile_id)!.commissionRateBps = 600;
+        return current;
+      }
+    }
+    const fixture = await seed();
+    await expect(makeService(new ChangedCommission()).checkout(fixture.command)).rejects.toBeInstanceOf(ConflictException);
+    await expect(service.checkout({ ...fixture.command, selectedCartItemIds: [fixture.lines[0].id] }))
+      .rejects.toBeInstanceOf(ConflictException);
     expect(await counts(fixture.buyer)).toEqual({ claims: 0, orders: 0, attempts: 0, reservations: 0, events: 0, cart: 3 });
   });
   it('rolls back when a selected warehouse has insufficient stock', async () => {

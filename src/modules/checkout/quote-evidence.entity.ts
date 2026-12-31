@@ -9,6 +9,7 @@ export class CheckoutQuote {
   @Column('char', { length: 3 }) currency: string;
   @Column('varchar', { name: 'calculation_version', length: 64 }) calculationVersion: string;
   @Column('varchar', { name: 'payload_hash', length: 128 }) payloadHash: string;
+  @Column('jsonb', { name: 'policy_snapshot', nullable: true }) policySnapshot: unknown;
   @Column('jsonb', { name: 'delivery_address_snapshot' }) deliveryAddressSnapshot: unknown;
   @Column('numeric', { name: 'items_subtotal_amount', precision: 20, scale: 0 }) itemsSubtotalAmount: string;
   @Column('numeric', { name: 'discount_amount', precision: 20, scale: 0 }) discountAmount: string;

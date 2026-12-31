@@ -1,3 +1,4 @@
+import { AddCheckoutQuotePolicySnapshot1796310000000 } from '../src/database/migrations/1796310000000-AddCheckoutQuotePolicySnapshot.js';
 import { CreatePaymentAndOutboxFoundation1796300000000 } from '../src/database/migrations/1796300000000-CreatePaymentAndOutboxFoundation.js';
 import { PAYMENT_ENTITIES } from '../src/modules/payments/payment-foundation.entity.js';
 import { OutboxEvent } from '../src/modules/outbox/outbox-event.entity.js';
@@ -233,6 +234,7 @@ function createCartTestDataSource(): DataSource {
     CreateSellerOrdersAndOrderItems1796280000000,
     CreateInventoryReservations1796290000000,
     CreatePaymentAndOutboxFoundation1796300000000,
+    AddCheckoutQuotePolicySnapshot1796310000000,
   ];
   let previousTimestamp = 0;
   const seenTimestamps = new Set<number>();

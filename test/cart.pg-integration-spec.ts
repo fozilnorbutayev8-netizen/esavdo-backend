@@ -153,7 +153,7 @@ describe('Cart PostgreSQL integration', () => {
     await expect(dataSource.query(`SELECT to_regclass('public.carts') AS table_name`)).resolves.toEqual([{ table_name: 'carts' }]);
 
     // Roll back dependent checkout migrations first, before any test creates history.
-    for (let i = 0; i < 8; i++) await dataSource.undoLastMigration({ transaction: 'all' });
+    for (let i = 0; i < 9; i++) await dataSource.undoLastMigration({ transaction: 'all' });
     const tables = await dataSource.query(`
       SELECT to_regclass('public.carts') AS carts,
         to_regclass('public.cart_items') AS cart_items,
@@ -173,6 +173,7 @@ describe('Cart PostgreSQL integration', () => {
       'CreateSellerOrdersAndOrderItems1796280000000',
       'CreateInventoryReservations1796290000000',
       'CreatePaymentAndOutboxFoundation1796300000000',
+      'AddCheckoutQuotePolicySnapshot1796310000000',
     ]);
   });
 

@@ -3,7 +3,7 @@ import type { EntityManager } from 'typeorm';
 
 export type QuoteRow = {
   id: string; buyer_user_id: string; cart_fingerprint: string; currency: string;
-  calculation_version: string; payload_hash: string; delivery_address_snapshot: unknown;
+  calculation_version: string; payload_hash: string; delivery_address_snapshot: unknown; policy_snapshot?: unknown;
   items_subtotal_amount: string; discount_amount: string; delivery_amount: string;
   tax_amount: string | null; grand_total_amount: string; expires_at: Date;
 };
