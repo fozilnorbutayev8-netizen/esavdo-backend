@@ -22,7 +22,7 @@ Administrators can read and update the standard at
 an integer `hours` and an optional `reason`. Each update creates an
 immutable policy revision.
 
-Readiness emits `seller.ready_to_ship` for the future courier assignment
-flow. Courier assignment and shipment dispatch remain separate work.
+Readiness creates the accepted shipment plan and emits `seller.ready_to_ship`.
+See `SHIPMENT_ALLOCATION.md` for courier assignments and pickup.
 Review and apply migration `1796350000000` before using these endpoints.
 No production migration has been run.

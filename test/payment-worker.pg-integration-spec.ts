@@ -12,6 +12,7 @@ import { CreateLatePaymentRefunds1796320000000 } from '../src/database/migration
 import { AllowSellerCancellationRefunds1796330000000 } from '../src/database/migrations/1796330000000-AllowSellerCancellationRefunds.js';
 import { CreateSellerDecisionAudit1796340000000 } from '../src/database/migrations/1796340000000-CreateSellerDecisionAudit.js';
 import { CreateSellerPreparation1796350000000 } from '../src/database/migrations/1796350000000-CreateSellerPreparation.js';
+import { CreateShipmentAllocation1796360000000 } from '../src/database/migrations/1796360000000-CreateShipmentAllocation.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -22,6 +23,7 @@ import { OrderProjectionService } from '../src/modules/orders/order-projection.s
 import { PaymentExpiryService } from '../src/modules/orders/payment-expiry.service.js';
 import { SellerOrderDecisionService } from '../src/modules/orders/seller-order-decision.service.js';
 import { SellerPreparationService } from '../src/modules/orders/seller-preparation.service.js';
+import { ShipmentAllocationService } from '../src/modules/orders/shipment-allocation.service.js';
 import { SellerPreparationPolicy, SellerPreparationSettingsService } from '../src/modules/orders/seller-preparation.policy.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
@@ -38,7 +40,7 @@ import type { QuoteCalculation, QuoteCalculationInput } from '../src/modules/che
 import { initializeCartTestDatabase } from './cart-test-data-source.js';
 
 class FixtureQuotePolicy extends QuoteCalculationPolicy {
-  constructor(private readonly freeSeller?: string) { super(); }
+  constructor(private readonly freeSeller?: string, private readonly marketplace = false, private readonly split = false) { super(); }
   async calculate(input: QuoteCalculationInput): Promise<QuoteCalculation> {
     const selected = input.lines.filter((l) => input.selectedCartItemIds.includes(l.cart_item_id));
     const sellers = [...new Set(input.lines.map((l) => l.seller_profile_id))];
@@ -51,13 +53,16 @@ class FixtureQuotePolicy extends QuoteCalculationPolicy {
         unitPrice: l.seller_profile_id === this.freeSeller ? '0' : '100',
         marketplaceDiscount: l.seller_profile_id === this.freeSeller ? '0' : '10',
         sellerDiscount: l.seller_profile_id === this.freeSeller ? '0' : '5', discountInputs: {} }])),
-      shipments: sellers.filter((id) => selected.some((l) => l.seller_profile_id === id)).map((id) => ({
-        sellerId: id, warehouseId: input.balances.find((b) => b.variant_id === selected.find((l) => l.seller_profile_id === id)!.variant_id)!.warehouse_id,
-        deliveryMode: 'seller_delivery' as const,
+      shipments: sellers.filter((id) => selected.some((l) => l.seller_profile_id === id)).flatMap((id) => {
+        const balances = input.balances.filter((b) => b.variant_id === selected.find((l) => l.seller_profile_id === id)!.variant_id);
+        return (this.split ? balances : balances.slice(0,1)).map((balance) => ({
+        sellerId: id, warehouseId: balance.warehouse_id,
+        deliveryMode: this.marketplace ? 'marketplace_courier' as const : 'seller_delivery' as const,
         roadDistanceM: 1000, etaValue: '15', etaUnit: 'minutes', routeProvider: 'test', routeReference: null,
         routeVersion: 'test', routeCalculatedAt: new Date(), tariffId: 'test', tariffVersion: 'test',
         tariffInputs: {}, deliveryFee: id === this.freeSeller ? '0' : '5', destinationSnapshot: {},
-        allocations: selected.filter((l) => l.seller_profile_id === id).map((l) => ({ cartItemId: l.cart_item_id, quantity: l.quantity })) })),
+        allocations: selected.filter((l) => l.seller_profile_id === id).map((l) => ({ cartItemId: l.cart_item_id, quantity: this.split ? 1 : l.quantity })) }));
+      }),
     };
   }
 }
@@ -94,15 +99,17 @@ describe('Payment worker', () => {
     const runner = await transaction();
     try {
       for (const table of ['users','seller_profiles','products','product_variants','product_attribute_values',
-        'warehouses','warehouse_inventories','categories','carts','cart_items']) {
+        'warehouses','warehouse_inventories','inventory_movements','categories','carts','cart_items']) {
         await runner.query('CREATE TABLE "' + schema + '".' + table + ' (LIKE public.' + table + ' INCLUDING ALL)');
       }
+      await runner.query('ALTER TABLE inventory_movements ADD FOREIGN KEY (warehouse_id) REFERENCES warehouses(id), ' +
+        'ADD FOREIGN KEY (variant_id) REFERENCES product_variants(id), ADD FOREIGN KEY (actor_user_id) REFERENCES users(id)');
       for (const migration of [new AddCheckoutScopedTargets1796250000000(), new CreateCheckoutQuoteEvidence1796260000000(),
         new CreateCheckoutClaimsAndParentOrders1796270000000(), new CreateSellerOrdersAndOrderItems1796280000000(),
         new CreateInventoryReservations1796290000000(), new CreatePaymentAndOutboxFoundation1796300000000(),
         new AddCheckoutQuotePolicySnapshot1796310000000(), new CreateLatePaymentRefunds1796320000000(),
         new AllowSellerCancellationRefunds1796330000000(), new CreateSellerDecisionAudit1796340000000(),
-        new CreateSellerPreparation1796350000000()]) await migration.up(runner);
+        new CreateSellerPreparation1796350000000(), new CreateShipmentAllocation1796360000000()]) await migration.up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -130,14 +137,20 @@ describe('Payment worker', () => {
       await m.query('INSERT INTO warehouse_inventories (warehouse_id,variant_id,on_hand_quantity) VALUES ($1,$2,10)', [warehouse,variant]);
       await m.query('INSERT INTO carts (id,user_id) VALUES ($1,$2)', [cart,buyer]);
       await m.query('INSERT INTO cart_items (id,cart_id,variant_id,quantity) VALUES ($1,$2,$3,2)', [line,cart,variant]);
-      return { buyer, address: randomUUID(), line, variant, sellerUser, cart, category };
+      return { buyer, address: randomUUID(), line, variant, sellerUser, seller, cart, category };
     });
   }
   function consentService() { return new CheckoutConsentService(scoped); }
-  async function command(multi = false, free = false) {
+  async function command(multi = false, free = false, marketplace = false, split = false) {
     const fixture = await seed();
     const lines = [fixture.line];
     let freeSeller: string | undefined;
+    if (split) await committed(async (m) => {
+      const warehouse = randomUUID();
+      await m.query("INSERT INTO warehouses (id,seller_id,name,address,latitude,longitude) VALUES ($1,$2,'W2','Address',41,69)",
+        [warehouse,fixture.seller]);
+      await m.query('INSERT INTO warehouse_inventories (warehouse_id,variant_id,on_hand_quantity) VALUES ($1,$2,10)', [warehouse,fixture.variant]);
+    });
     if (multi) {
       const line = randomUUID();
       await committed(async (m) => {
@@ -153,7 +166,7 @@ describe('Payment worker', () => {
       });
       lines.push(line);
     }
-    const quote = await service(new FixtureQuotePolicy(freeSeller)).create(fixture.buyer, fixture.address);
+    const quote = await service(new FixtureQuotePolicy(freeSeller,marketplace,split)).create(fixture.buyer, fixture.address);
     return { fixture, quote, body: {
       quoteId: quote.id as string, quoteHash: quote.payload_hash as string, accept: true as const,
       selectedCartItemIds: lines, acceptedShipmentPlan: quote.shipments.map((s) => ({
@@ -180,8 +193,8 @@ describe('Payment worker', () => {
       };
     }
   }
-  async function makeOrder(multi = false, free = false) {
-    const { fixture, body } = await command(multi,free);
+  async function makeOrder(multi = false, free = false, marketplace = false, split = false) {
+    const { fixture, body } = await command(multi,free,marketplace,split);
     const consent = await consentService().create(fixture.buyer,body);
     const checkout = new CheckoutOrchestrationService(scoped,new CheckoutValidationService(),new FixtureCheckoutPolicy(),
       new InventoryReservationService(),new OrderProjectionService(),new OutboxService(scoped));
@@ -452,6 +465,9 @@ describe('Payment worker', () => {
   function decisions() {
     return new SellerOrderDecisionService(scoped,new InventoryReservationService(),new OrderProjectionService(),new OutboxService(scoped));
   }
+  function shipments() {
+    return new ShipmentAllocationService(scoped,new InventoryReservationService(),new OrderProjectionService(),new OutboxService(scoped));
+  }
   async function pay() {
     const provider = new FixtureProvider();
     provider.initKind = 'succeeded';
@@ -548,7 +564,7 @@ describe('Payment worker', () => {
     const [snapshot] = await scoped.query(`SELECT preparation_policy_version,
       preparation_deadline_at=accepted_at+interval '24 hours' AS default_deadline FROM seller_orders WHERE id=$1`, [order.sellerOrder]);
     expect(snapshot).toMatchObject({ preparation_policy_version: 'default-24h-v1', default_deadline: true });
-    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped));
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),shipments());
     await expect(prep.start(order.sellerOrder,randomUUID(),'start')).rejects.toThrow();
     await expect(prep.ready(order.sellerOrder,order.sellerUser,'early')).rejects.toThrow();
     const started = await prep.start(order.sellerOrder,order.sellerUser,'start');
@@ -583,5 +599,88 @@ describe('Payment worker', () => {
       expect.objectContaining({ id: first.sellerOrder, preparation_policy_version: 'default-24h-v1', hours: '24.0000000000000000' }),
       expect.objectContaining({ id: second.sellerOrder, preparation_policy_version: policy.version, hours: '48.0000000000000000' }),
     ]));
+  });
+  it('plans and picks up a marketplace shipment once, consuming its warehouse reservation', async () => {
+    const order = await makeOrder(false,false,true);
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id,status,delivery_mode,quote_snapshot FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    expect(shipment).toMatchObject({ status: 'pending', delivery_mode: 'marketplace_courier' });
+    expect(shipment.quote_snapshot.tariff_version).toBe('test');
+    await expect(plans.pickup(shipment.id)).rejects.toThrow();
+    await plans.assign(shipment.id,'courier-1');
+    await plans.assign(shipment.id,'courier-1');
+    await expect(plans.assign(shipment.id,'courier-2')).rejects.toThrow();
+    await expect(plans.pickup(shipment.id)).rejects.toThrow();
+    await plans.courierDecision(shipment.id,'courier-1',true);
+    await Promise.all([plans.pickup(shipment.id),plans.pickup(shipment.id)]);
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'shipped', reservation_status: 'consumed' });
+    const [item] = await scoped.query('SELECT remaining_unshipped_quantity,shipped_not_delivered_quantity FROM order_items WHERE seller_order_id=$1',
+      [order.sellerOrder]);
+    expect(item).toMatchObject({ remaining_unshipped_quantity: 0, shipped_not_delivered_quantity: 2 });
+    const [events] = await scoped.query("SELECT count(*) AS n FROM shipment_events WHERE shipment_id=$1 AND action='picked_up'", [shipment.id]);
+    expect(events.n).toBe('1');
+  });
+  it('picks up seller delivery shipments without marketplace courier assignment', async () => {
+    const order = await makeOrder();
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    await expect(plans.assign(shipment.id,'courier')).rejects.toThrow();
+    await plans.pickup(shipment.id);
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'shipped', reservation_status: 'consumed' });
+  });
+  it('ships split warehouse allocations independently', async () => {
+    const order = await makeOrder(false,false,false,true);
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const rows = await scoped.query('SELECT id,warehouse_id FROM shipments WHERE seller_order_id=$1 ORDER BY id', [order.sellerOrder]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].warehouse_id).not.toBe(rows[1].warehouse_id);
+    await plans.pickup(rows[0].id);
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'partially_shipped', reservation_status: 'partially_settled' });
+    await plans.pickup(rows[1].id);
+    expect(await status(order.parent)).toMatchObject({ seller_status: 'shipped', reservation_status: 'consumed' });
+    const movements = await scoped.query("SELECT warehouse_id,quantity_delta FROM inventory_movements WHERE source_reference IN " +
+      "(SELECT 'reservation:' || id::text FROM inventory_reservation_items WHERE seller_order_id=$1)", [order.sellerOrder]);
+    expect(movements).toHaveLength(2);
+    expect(movements.every((m: { quantity_delta: number }) => m.quantity_delta === -1)).toBe(true);
+  });
+  it('returns rejected and expired courier assignments to the pool', async () => {
+    const order = await makeOrder(false,false,true);
+    await pay();
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),new OutboxService(scoped),plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    await plans.assign(shipment.id,'first');
+    await plans.courierDecision(shipment.id,'first',false);
+    await plans.assign(shipment.id,'second');
+    await plans.courierDecision(shipment.id,'second',true);
+    await committed(async (m) => {
+      await m.query('ALTER TABLE shipments DISABLE TRIGGER protect_shipment');
+      await m.query("UPDATE shipments SET pickup_deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1", [shipment.id]);
+      await m.query('ALTER TABLE shipments ENABLE TRIGGER protect_shipment');
+    });
+    await expect(plans.pickup(shipment.id)).rejects.toThrow();
+    expect(await plans.expireAssignments()).toEqual({ expired: 1, errors: 0 });
+    await plans.assign(shipment.id,'third');
+    const history = await scoped.query('SELECT courier_reference,status FROM courier_assignments WHERE shipment_id=$1 ORDER BY created_at,id', [shipment.id]);
+    expect(history).toEqual([{ courier_reference: 'first', status: 'rejected' },
+      { courier_reference: 'second', status: 'expired' },{ courier_reference: 'third', status: 'assigned' }]);
   });
 });

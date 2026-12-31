@@ -4,6 +4,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
 import { OrderProjectionService } from './order-projection.service.js';
+import { ShipmentAllocationService } from './shipment-allocation.service.js';
 
 type Action = 'start' | 'ready' | 'extend';
 type Result = { sellerOrderId: string; fulfillmentStatus: string; preparationDeadlineAt: Date };
@@ -11,7 +12,7 @@ type Result = { sellerOrderId: string; fulfillmentStatus: string; preparationDea
 @Injectable()
 export class SellerPreparationService {
   constructor(private readonly db: DataSource, private readonly projection: OrderProjectionService,
-    private readonly outbox: OutboxService) {}
+    private readonly outbox: OutboxService, private readonly shipments: ShipmentAllocationService) {}
 
   start(id: string, user: string, key: string) { return this.change(id,user,key,'start'); }
   ready(id: string, user: string, key: string) { return this.change(id,user,key,'ready'); }
@@ -93,6 +94,7 @@ export class SellerPreparationService {
       } else if (action === 'ready') {
         await m.query("UPDATE seller_orders SET fulfillment_status='ready_to_ship',ready_to_ship_at=clock_timestamp()," +
           'version=version+1,updated_at=clock_timestamp() WHERE id=$1', [id]);
+        await this.shipments.plan(m,id);
       } else {
         await m.query('UPDATE seller_orders SET preparation_deadline_at=$2::timestamptz,version=version+1,updated_at=clock_timestamp() WHERE id=$1',
           [id,nextDeadline]);
