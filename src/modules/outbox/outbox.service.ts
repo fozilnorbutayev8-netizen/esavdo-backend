@@ -56,17 +56,20 @@ export class OutboxService {
   }
 
   /** Call from a worker outside any aggregate transaction. The lease commits before returning. */
-  async claim(owner: string, limit: number, leaseSeconds: number): Promise<OutboxLease[]> {
+  async claim(owner: string, limit: number, leaseSeconds: number, eventTypes?: readonly string[]): Promise<OutboxLease[]> {
     if (typeof owner !== 'string' || !/^[a-zA-Z0-9_.-]{1,80}$/.test(owner) ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
-      !Number.isSafeInteger(leaseSeconds) || leaseSeconds < 1 || leaseSeconds > 300) {
+      !Number.isSafeInteger(leaseSeconds) || leaseSeconds < 1 || leaseSeconds > 300 ||
+      (eventTypes !== undefined && (!Array.isArray(eventTypes) || !eventTypes.length || eventTypes.length > 100 ||
+        eventTypes.some((type) => typeof type !== 'string' || !/^[a-z][a-z0-9_.-]{0,79}$/.test(type))))) {
       throw new BadRequestException('Invalid outbox lease parameters');
     }
     return this.dataSource.transaction('READ COMMITTED', async (manager) => manager.query(
       `WITH candidates AS (
         SELECT id FROM outbox_events
-        WHERE (status='ready' AND coalesce(next_retry_at,available_at) <= clock_timestamp())
-           OR (status='leased' AND lease_until <= clock_timestamp())
+        WHERE ((status='ready' AND coalesce(next_retry_at,available_at) <= clock_timestamp())
+           OR (status='leased' AND lease_until <= clock_timestamp()))
+          AND ($4::text[] IS NULL OR event_type=ANY($4::text[]))
         ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
       ), leased AS (
         UPDATE outbox_events e SET status='leased',attempts=e.attempts+1,next_retry_at=NULL,
@@ -75,7 +78,7 @@ export class OutboxService {
         RETURNING e.id,e.event_type,e.aggregate_type,e.aggregate_id,e.aggregate_version,e.idempotency_key,
           e.payload,e.attempts,e.lease_token,e.lease_until
       ) SELECT * FROM leased ORDER BY id`,
-      [limit,owner,leaseSeconds],
+      [limit,owner,leaseSeconds,eventTypes ?? null],
     ) as Promise<OutboxLease[]>);
   }
 

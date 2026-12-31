@@ -25,7 +25,7 @@ export class InventoryReservationReader {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new RangeError('Invalid candidate limit');
     const rows = await manager.query(
       "SELECT p.id FROM parent_orders p WHERE p.order_status='awaiting_payment' " +
-      "AND p.payment_status IN ('pending','processing') AND p.payment_expires_at <= statement_timestamp() " +
+      "AND p.payment_status IN ('pending','processing','failed','reconciliation_required') AND p.payment_expires_at <= statement_timestamp() " +
       "AND EXISTS (SELECT 1 FROM inventory_reservations r WHERE r.parent_order_id=p.id AND r.status='payment_pending') " +
       "ORDER BY p.payment_expires_at,p.id LIMIT $1", [limit],
     ) as Array<{ id: string }>;
