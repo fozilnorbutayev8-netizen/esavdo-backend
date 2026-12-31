@@ -280,7 +280,7 @@ export class InventoryReservationService {
     if (request.type === 'confirm' && (scope.parent.payment_status !== 'paid' || !scope.parent.paid_on_time)) {
       return conflict('Tasdiqlangan to‘lov mavjud emas');
     }
-    if (request.type === 'expire' && (scope.parent.payment_status !== 'expired' ||
+    if (request.type === 'expire' && (!['expired','reconciliation_required'].includes(scope.parent.payment_status) || scope.parent.paid_on_time ||
       scope.parent.order_status !== 'cancelled' || scope.parent.before_deadline)) return conflict('To‘lov muddati tugamagan');
     const selected = request.type === 'release' || request.type === 'consume'
       ? scope.lockedItems.filter((i) => i.id === request.allocationId) : scope.lockedItems;

@@ -25,7 +25,7 @@ reconciliation retries. After 20 reconciliation attempts it dead-letters the
 event and leaves the payment for manual reconciliation. Provider credentials
 and raw responses must never be logged.
 
-Webhook signature verification, refund execution and the order expiry consumer
-remain separate integrations. The worker emits their required events without
-claiming them. No real provider, credentials or production activation are
-included here.
+Webhook signature verification remains a separate integration. The lifecycle
+worker consumes expiry and late-refund events as described in
+`CHECKOUT_PAYMENT_LIFECYCLE.md`. No real provider, credentials or production
+activation are included here.

@@ -17,6 +17,7 @@
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "start:payment-worker": "node dist/payment-worker-main.js",
+    "start:payment-lifecycle": "node dist/payment-lifecycle-main.js",
     "lint": "oxlint --type-aware src/ test/",
     "test": "vitest run",
     "test:watch": "vitest",

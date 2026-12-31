@@ -3,6 +3,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { createApplicationPostgresSslOptions } from '../../database/postgres-ssl.config.js';
 import { PaymentWorkerModule } from './payment-worker.module.js';
+import { PaymentLifecycleModule } from '../orders/payment-lifecycle.module.js';
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { PaymentWorkerModule } from './payment-worker.module.js';
       }),
     }),
     PaymentWorkerModule,
+    PaymentLifecycleModule,
   ],
 })
 export class PaymentWorkerRootModule {}

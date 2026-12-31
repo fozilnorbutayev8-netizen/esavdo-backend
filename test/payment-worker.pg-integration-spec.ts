@@ -8,6 +8,7 @@ import { CreateSellerOrdersAndOrderItems1796280000000 } from '../src/database/mi
 import { CreateInventoryReservations1796290000000 } from '../src/database/migrations/1796290000000-CreateInventoryReservations.js';
 import { CreatePaymentAndOutboxFoundation1796300000000 } from '../src/database/migrations/1796300000000-CreatePaymentAndOutboxFoundation.js';
 import { AddCheckoutQuotePolicySnapshot1796310000000 } from '../src/database/migrations/1796310000000-AddCheckoutQuotePolicySnapshot.js';
+import { CreateLatePaymentRefunds1796320000000 } from '../src/database/migrations/1796320000000-CreateLatePaymentRefunds.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -15,9 +16,12 @@ import type { CheckoutPolicyInput, CheckoutPolicyResult } from '../src/modules/c
 import { InventoryReservationService } from '../src/modules/inventory/reservations/inventory-reservation.service.js';
 import { InventoryReservationReader } from '../src/modules/inventory/reservations/inventory-reservation.reader.js';
 import { OrderProjectionService } from '../src/modules/orders/order-projection.service.js';
+import { PaymentExpiryService } from '../src/modules/orders/payment-expiry.service.js';
 import { OutboxService } from '../src/modules/outbox/outbox.service.js';
 import { PaymentWorkerService } from '../src/modules/payments/payment-worker.service.js';
 import { PaymentWorkerStateService } from '../src/modules/payments/payment-worker-state.service.js';
+import { LateRefundService, RefundProviderRegistry } from '../src/modules/payments/late-refund.service.js';
+import type { RefundProviderAdapter, RefundRequest, RefundResult } from '../src/modules/payments/late-refund.service.js';
 import { PaymentProviderRegistry, PaymentWorkerOptions } from '../src/modules/payments/payment-provider.js';
 import type { PaymentProviderAdapter, PaymentProviderRequest, PaymentProviderResult } from '../src/modules/payments/payment-provider.js';
 import { CheckoutConsentService } from '../src/modules/checkout/checkout-consent.service.js';
@@ -87,7 +91,7 @@ describe('Payment worker', () => {
       for (const migration of [new AddCheckoutScopedTargets1796250000000(), new CreateCheckoutQuoteEvidence1796260000000(),
         new CreateCheckoutClaimsAndParentOrders1796270000000(), new CreateSellerOrdersAndOrderItems1796280000000(),
         new CreateInventoryReservations1796290000000(), new CreatePaymentAndOutboxFoundation1796300000000(),
-        new AddCheckoutQuotePolicySnapshot1796310000000()]) await migration.up(runner);
+        new AddCheckoutQuotePolicySnapshot1796310000000(), new CreateLatePaymentRefunds1796320000000()]) await migration.up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -327,5 +331,91 @@ describe('Payment worker', () => {
     expect(await status(order.parent)).toMatchObject({ attempt_status: 'cancelled' });
     const [other] = await scoped.query("SELECT status FROM outbox_events WHERE idempotency_key=$1", ['other:' + order.parent]);
     expect(other.status).toBe('ready');
+  });
+  function expiry() {
+    return new PaymentExpiryService(scoped,new InventoryReservationReader(),new InventoryReservationService(),
+      new OrderProjectionService(),new OutboxService(scoped));
+  }
+  it('expires once under parallel workers and releases only reserved stock', async () => {
+    const order = await makeOrder();
+    await expire(order.parent);
+    const results = await Promise.all([expiry().expire(order.parent),expiry().expire(order.parent)]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await status(order.parent)).toMatchObject({ order_status: 'cancelled', payment_status: 'expired',
+      attempt_status: 'cancelled', reservation_status: 'expired', seller_status: 'cancelled', claim_state: 'completed' });
+    const [item] = await scoped.query('SELECT remaining_quantity,released_quantity,reserved_quantity FROM inventory_reservation_items i ' +
+      'JOIN inventory_reservations r ON r.id=i.reservation_id WHERE r.parent_order_id=$1', [order.parent]);
+    expect(item.remaining_quantity).toBe(0);
+    expect(item.released_quantity).toBe(item.reserved_quantity);
+  });
+  it('never expires a paid order', async () => {
+    const order = await makeOrder();
+    const provider = new FixtureProvider();
+    provider.initKind = 'succeeded';
+    await worker(provider).worker.runBatch('test',1);
+    expect(await expiry().expire(order.parent)).toBe(false);
+    expect(await status(order.parent)).toMatchObject({ payment_status: 'paid', reservation_status: 'confirmed' });
+  });
+  class FixtureRefundProvider implements RefundProviderAdapter {
+    initCalls = 0;
+    lookupCalls = 0;
+    async initiate(_request: RefundRequest, _signal: AbortSignal): Promise<RefundResult> {
+      this.initCalls++;
+      throw new Error('ambiguous refund');
+    }
+    async lookup(request: RefundRequest, _signal: AbortSignal): Promise<RefundResult> {
+      this.lookupCalls++;
+      return { kind: 'succeeded', refundId: request.refundId, amount: request.amount, currency: request.currency,
+        paymentTransactionId: request.paymentTransactionId, providerRefundId: 'refund-' + request.refundId };
+    }
+  }
+  class RefundRegistry extends RefundProviderRegistry {
+    constructor(private readonly adapter: FixtureRefundProvider, private readonly enabled = true) { super(); }
+    get configured() { return this.enabled; }
+    get(provider: string) { return provider === 'test' ? this.adapter : undefined; }
+  }
+  it('refunds a late capture through lookup after an ambiguous refund without a second initiation', async () => {
+    const order = await makeOrder();
+    const payment = worker(new FixtureProvider()).worker;
+    await payment.runBatch('test',1);
+    await expire(order.parent);
+    expect(await expiry().expire(order.parent)).toBe(true);
+    expect(await status(order.parent)).toMatchObject({ order_status: 'cancelled', payment_status: 'reconciliation_required',
+      reservation_status: 'expired' });
+    await payment.runBatch('test',1);
+    const adapter = new FixtureRefundProvider();
+    const outbox = new OutboxService(scoped);
+    const disabled = new LateRefundService(scoped,outbox,new RefundRegistry(adapter,false));
+    expect(await disabled.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    expect(await disabled.runBatch('test',1)).toEqual({ claimed: 0, errors: 0 });
+    const refunds = new LateRefundService(scoped,outbox,new RefundRegistry(adapter));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' " +
+      "WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    expect([adapter.initCalls,adapter.lookupCalls]).toEqual([1,1]);
+    expect(await status(order.parent)).toMatchObject({ order_status: 'cancelled', payment_status: 'refunded',
+      reservation_status: 'expired', seller_status: 'cancelled' });
+    const [refund] = await scoped.query('SELECT r.status,r.amount,a.status AS attempt_status,count(i.order_item_id) AS items ' +
+      'FROM refunds r JOIN refund_attempts a ON a.refund_id=r.id JOIN refund_items i ON i.refund_id=r.id ' +
+      'WHERE r.parent_order_id=$1 GROUP BY r.id,a.id', [order.parent]);
+    expect(refund).toMatchObject({ status: 'succeeded', attempt_status: 'succeeded', items: '1' });
+  });
+  it('waits for expiry when the late refund event arrives first', async () => {
+    const order = await makeOrder();
+    const payment = worker(new FixtureProvider()).worker;
+    await payment.runBatch('test',1);
+    await expire(order.parent);
+    await payment.runBatch('test',1);
+    const refunds = new LateRefundService(scoped,new OutboxService(scoped),new RefundRegistry(new FixtureRefundProvider(),false));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [before] = await scoped.query('SELECT count(*) AS n FROM refunds WHERE parent_order_id=$1', [order.parent]);
+    expect(before.n).toBe('0');
+    expect(await expiry().expire(order.parent)).toBe(true);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' " +
+      "WHERE aggregate_id=$1 AND event_type='payment.refund_required' AND status='ready'", [order.parent]));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [after] = await scoped.query('SELECT count(*) AS n FROM refunds WHERE parent_order_id=$1', [order.parent]);
+    expect(after.n).toBe('1');
   });
 });

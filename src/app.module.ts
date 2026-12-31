@@ -22,6 +22,7 @@ import { CheckoutConsentApiModule } from './modules/checkout/checkout-consent-ap
 import { CheckoutQuoteApiModule } from './modules/checkout/checkout-quote-api.module.js';
 import { CheckoutQuoteEvidenceModule } from './modules/checkout/checkout-quote-evidence.module.js';
 import { PaymentWorkerModule } from './modules/payments/payment-worker.module.js';
+import { PaymentLifecycleModule } from './modules/orders/payment-lifecycle.module.js';
 import { PaymentFoundationModule } from './modules/payments/payment-foundation.module.js';
 import { OutboxModule } from './modules/outbox/outbox.module.js';
 import { OrdersModule } from './modules/orders/orders.module.js';
@@ -66,6 +67,7 @@ import { OrdersModule } from './modules/orders/orders.module.js';
     OrdersModule,
     PaymentFoundationModule,
     PaymentWorkerModule,
+    PaymentLifecycleModule,
     OutboxModule,
   ],
   controllers: [AppController],
