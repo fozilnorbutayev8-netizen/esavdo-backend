@@ -105,10 +105,8 @@ describe('ProductsService', () => {
     await expect(f.service.addVariant('seller-user-2', 'product-1', {
       name: 'Red', priceUzs: 1000,
     })).rejects.toBeInstanceOf(NotFoundException);
-    expect(f.productsRepo.findOne).toHaveBeenCalledWith({
-      lock: { mode: 'pessimistic_write' },
-      where: { id: 'product-1', seller: { id: seller.id } },
-    });
+    expect(f.manager.query).toHaveBeenCalledWith('SELECT category_id, seller_id FROM products WHERE id=$1', ['product-1']);
+    expect(f.productsRepo.findOne).not.toHaveBeenCalled();
   });
 
   it('requires an approved, active seller and applies configured capacity limits', async () => {

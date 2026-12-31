@@ -8,6 +8,7 @@ import { CategoryTranslation } from './category-translation.entity.js';
 import { Category } from './category.entity.js';
 import { CATEGORY_LOCALES, CategoryLocale } from './category-locale.js';
 import { lockCategoryAncestors } from './category-locking.js';
+import { ACTIVE_CATEGORY_ANCESTORS } from './category-visibility.js';
 
 export interface CategoryTranslationInput {
   name: string;
@@ -99,6 +100,11 @@ export class CategoriesService {
   }
 
   async getPublicById(id: string, locale?: CategoryLocale): Promise<Category> {
+    const visible = await this.dataSource.query(
+      `SELECT category.id FROM categories category WHERE category.id=$1 AND ${ACTIVE_CATEGORY_ANCESTORS}`,
+      [id],
+    ) as Array<{ id: string }>;
+    if (!visible.length) throw new NotFoundException('Kategoriya topilmadi');
     const category = await this.dataSource.getRepository(Category).findOne({
       where: { id, isActive: true },
       relations: { translations: true, parent: true },

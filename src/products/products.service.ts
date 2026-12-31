@@ -6,6 +6,7 @@ import { DataSource, EntityManager, Not } from 'typeorm';
 import { SellerAccountStatus, SellerApprovalStatus, SellerProfile } from '../modules/sellers/seller-profile.entity.js';
 import { Category } from './categories/category.entity.js';
 import { lockCategoryAncestors } from './categories/category-locking.js';
+import { ACTIVE_CATEGORY_ANCESTORS } from './categories/category-visibility.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { CreateProductVariantDto } from './dto/create-product-variant.dto.js';
 import {
@@ -235,6 +236,7 @@ export class ProductsService {
       .andWhere('seller.seller_status = :sellerStatus', { sellerStatus: SellerAccountStatus.ACTIVE })
       .andWhere('seller.archived_at IS NULL')
       .andWhere('category.is_active = true')
+      .andWhere(ACTIVE_CATEGORY_ANCESTORS)
       .getOne();
     if (!product) throw new NotFoundException('Mahsulot topilmadi');
     product.variants = product.variants.filter((variant) => !variant.isArchived);
@@ -261,7 +263,8 @@ export class ProductsService {
         sellerStatus: SellerAccountStatus.ACTIVE,
       })
       .andWhere('seller.archivedAt IS NULL')
-      .andWhere('category.isActive = true');
+      .andWhere('category.isActive = true')
+      .andWhere(ACTIVE_CATEGORY_ANCESTORS);
 
     if (query.search) {
       const escapedSearch = query.search.replace(/[\\%_]/g, '\\$&');

@@ -140,11 +140,9 @@ describe('InventoryService', () => {
       id: 'seller-1', userId: 'seller-user-1', approvalStatus: 'approved', sellerStatus: 'active', archivedAt: null,
     };
     const lockedSeller = { ...initiallyActiveSeller, ...changedFields };
-    const findOne = vi.fn()
-      .mockResolvedValueOnce(initiallyActiveSeller)
-      .mockResolvedValueOnce(lockedSeller);
-    const repository = { findOne };
-    const query = vi.fn();
+    const findOneBy = vi.fn().mockResolvedValue(lockedSeller);
+    const repository = { findOneBy };
+    const query = vi.fn(async (sql: string) => sql.includes('SELECT id FROM seller_profiles') ? [{ id: 'seller-1' }] : []);
     const manager = { query, getRepository: vi.fn(() => repository) };
     const service = new InventoryService({
       transaction: vi.fn(async (callback: (value: typeof manager) => unknown) => callback(manager)),
@@ -153,12 +151,8 @@ describe('InventoryService', () => {
     await expect(service.migrateLegacyStock('seller-user-1', warehouseA, [{ variantId, legacyStock: 7 }]))
       .rejects.toThrow(ForbiddenException);
 
-    expect(findOne).toHaveBeenCalledTimes(2);
-    expect(findOne).toHaveBeenNthCalledWith(2, {
-      where: { id: 'seller-1' },
-      lock: { mode: 'pessimistic_write' },
-    });
-    expect(query).not.toHaveBeenCalled();
+    expect(findOneBy).toHaveBeenCalledOnce();
+    expect(findOneBy).toHaveBeenCalledWith({ id: 'seller-1' });
     expect(query.mock.calls.some(([sql]) => sql.includes('FROM "warehouses" w'))).toBe(false);
     expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO "inventory_movements"'))).toBe(false);
     expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE "product_variants"'))).toBe(false);

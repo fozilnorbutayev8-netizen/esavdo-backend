@@ -62,8 +62,13 @@ describe('CategoriesService', () => {
 
   it('archives and reactivates a category without deleting it', async () => {
     const update = vi.fn().mockResolvedValue({ affected: 1 });
-    const dataSource = {
+    const manager = {
+      query: vi.fn(async (sql: string) => sql.includes('WITH RECURSIVE category_chain')
+        ? [{ id: 'category-id' }] : [{ id: 'category-id', parent_id: null, is_active: true }]),
       getRepository: vi.fn().mockReturnValue({ update }),
+    };
+    const dataSource = {
+      transaction: vi.fn(async (callback) => callback(manager)),
     } as unknown as DataSource;
     const service = new CategoriesService(dataSource);
 
@@ -130,6 +135,7 @@ describe('CategoriesService', () => {
     } as Category;
     const findOne = vi.fn().mockResolvedValue(category);
     const service = new CategoriesService({
+      query: vi.fn().mockResolvedValue([{ id: 'active-category' }]),
       getRepository: vi.fn().mockReturnValue({ findOne }),
     } as unknown as DataSource);
 
@@ -141,20 +147,20 @@ describe('CategoriesService', () => {
     expect(category.parent?.id).toBe('active-parent');
   });
 
-  it('does not include an inactive parent in active public category detail', async () => {
+  it('hides an active category when its parent is inactive', async () => {
     const category = {
       id: 'active-child',
       isActive: true,
       parent: { id: 'inactive-parent', isActive: false },
     } as Category;
     const service = new CategoriesService({
+      query: vi.fn().mockResolvedValue([]),
       getRepository: vi.fn().mockReturnValue({
         findOne: vi.fn().mockResolvedValue(category),
       }),
     } as unknown as DataSource);
 
-    await expect(service.getPublicById('active-child')).resolves.toBe(category);
-    expect(category.parent).toBeNull();
+    await expect(service.getPublicById('active-child')).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it.each([
@@ -163,6 +169,7 @@ describe('CategoriesService', () => {
   ])('returns 404 for a %s public category detail', async (_label, category) => {
     const findOne = vi.fn().mockResolvedValue(category);
     const service = new CategoriesService({
+      query: vi.fn().mockResolvedValue([]),
       getRepository: vi.fn().mockReturnValue({ findOne }),
     } as unknown as DataSource);
 
@@ -185,8 +192,12 @@ describe('CategoriesService', () => {
 
   it('reports missing categories when changing active state', async () => {
     const repository = { update: vi.fn().mockResolvedValue({ affected: 0 }) };
-    const service = new CategoriesService({
+    const manager = {
+      query: vi.fn().mockResolvedValue([]),
       getRepository: vi.fn().mockReturnValue(repository),
+    };
+    const service = new CategoriesService({
+      transaction: vi.fn(async (callback) => callback(manager)),
     } as unknown as DataSource);
 
     await expect(service.archiveCategory('missing')).rejects.toBeInstanceOf(
