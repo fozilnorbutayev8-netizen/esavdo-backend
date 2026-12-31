@@ -18,6 +18,7 @@ import { StorageModule } from './modules/storage/storage.module.js';
 import { CartModule } from './modules/cart/cart.module.js';
 import { InventoryModule } from './modules/inventory/inventory.module.js';
 import { CheckoutOrchestrationModule } from './modules/checkout/checkout-orchestration.module.js';
+import { CheckoutConsentApiModule } from './modules/checkout/checkout-consent-api.module.js';
 import { CheckoutQuoteApiModule } from './modules/checkout/checkout-quote-api.module.js';
 import { CheckoutQuoteEvidenceModule } from './modules/checkout/checkout-quote-evidence.module.js';
 import { PaymentFoundationModule } from './modules/payments/payment-foundation.module.js';
@@ -59,6 +60,7 @@ import { OrdersModule } from './modules/orders/orders.module.js';
     InventoryModule,
     CheckoutQuoteEvidenceModule,
     CheckoutQuoteApiModule,
+    CheckoutConsentApiModule,
     CheckoutOrchestrationModule,
     OrdersModule,
     PaymentFoundationModule,
