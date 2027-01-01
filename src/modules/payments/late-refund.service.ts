@@ -3,6 +3,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import type { EntityManager } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { enqueueNotification } from '../notifications/notification-events.js';
 import type { OutboxLease } from '../outbox/outbox.service.js';
 import { finishUpheldInspection } from '../orders/return-resolution.js';
 
@@ -217,6 +218,7 @@ export class LateRefundService {
         await m.query("UPDATE refund_attempts SET status='succeeded',provider_refund_id=$2,updated_at=clock_timestamp() WHERE id=$1",
           [row.attempt_id,verified.providerRefundId]);
         await m.query("UPDATE refunds SET status='succeeded',updated_at=clock_timestamp() WHERE id=$1", [row.id]);
+        await enqueueNotification(this.outbox,m,'refund_succeeded',row.parent_order_id,row.id);
         await this.outbox.enqueue(m,{ eventType: 'fiscal.refund_recorded', aggregateType: 'parent_order',
           aggregateId: row.parent_order_id, aggregateVersion: 1, idempotencyKey: 'fiscal:refund:' + row.id, payload: { referenceId: row.id } });
         if (['seller_rejected','seller_timeout','return'].includes(row.reason)) {

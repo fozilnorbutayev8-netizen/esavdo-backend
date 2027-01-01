@@ -4,6 +4,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import { InventoryReservationService } from '../inventory/reservations/inventory-reservation.service.js';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { enqueueNotification } from '../notifications/notification-events.js';
 import { OrderProjectionService } from './order-projection.service.js';
 import { SellerPreparationPolicy } from './seller-preparation.policy.js';
 
@@ -135,6 +136,7 @@ export class SellerOrderDecisionService {
       await this.outbox.enqueue(m,{ eventType: action === 'accept' ? 'seller.order_accepted' : 'seller.order_cancelled',
         aggregateType: 'parent_order', aggregateId: scope.parent_order_id, aggregateVersion: 1,
         idempotencyKey: 'seller:decision:' + id + ':' + action, payload: { referenceId: id } });
+      await enqueueNotification(this.outbox,m,action==='accept' ? 'seller_accepted' : 'seller_cancelled',scope.parent_order_id,id);
       await m.query("UPDATE order_operation_claims SET state='completed',result_reference=$2,completed_at=clock_timestamp()," +
         'updated_at=clock_timestamp() WHERE id=$1', [inserted[0].id,id]);
       return { sellerOrderId: id, outcome: action === 'accept' ? 'accepted' : 'cancelled' };

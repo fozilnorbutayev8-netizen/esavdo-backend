@@ -8,6 +8,7 @@ import { ReturnRefundService } from './modules/payments/return-refund.service.js
 import { SellerLedgerService } from './modules/payments/seller-ledger.service.js';
 import { SellerPayoutService } from './modules/payments/seller-payout.service.js';
 import { FiscalDocumentService } from './modules/fiscal/fiscal-document.service.js';
+import { NotificationCenterService } from './modules/notifications/notification-center.service.js';
 import { SellerOrderDecisionService } from './modules/orders/seller-order-decision.service.js';
 import { ShipmentAllocationService } from './modules/orders/shipment-allocation.service.js';
 import { ShipmentDeliveryService } from './modules/orders/shipment-delivery.service.js';
@@ -26,6 +27,7 @@ async function main() {
     const ledger = app.get(SellerLedgerService);
     const payouts = app.get(SellerPayoutService);
     const fiscal = app.get(FiscalDocumentService);
+    const notifications = app.get(NotificationCenterService);
     const sellers = app.get(SellerOrderDecisionService);
     const shipments = app.get(ShipmentAllocationService);
     const deliveries = app.get(ShipmentDeliveryService);
@@ -41,7 +43,8 @@ async function main() {
       const release = await payouts.releaseDue();
       const transfers = await payouts.runBatch(owner,1);
       const documents = await fiscal.runBatch(owner,5);
-      if (expired.errors || decisions.errors || assignments.errors || completion.errors || returnRefund.errors || refund.errors || accounting.errors || release.errors || transfers.errors || documents.errors) log.warn('Lifecycle batch had recoverable errors');
+      const messages = await notifications.runBatch(owner,10);
+      if (expired.errors || decisions.errors || assignments.errors || completion.errors || returnRefund.errors || refund.errors || accounting.errors || release.errors || transfers.errors || documents.errors || messages.errors) log.warn('Lifecycle batch had recoverable errors');
       if (!stopping) await new Promise<void>((resolve) => setTimeout(resolve,1000));
     }
   } finally {

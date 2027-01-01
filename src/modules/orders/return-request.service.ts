@@ -4,6 +4,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import type { EntityManager } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { enqueueNotification } from '../notifications/notification-events.js';
 
 export type ReturnPolicyDecision = { decision: 'eligible' | 'review' | 'ineligible'; version: string | null };
 
@@ -148,5 +149,6 @@ export class ReturnRequestService {
     await this.outbox.enqueue(m,{ eventType: status === 'withdrawn' ? 'return.withdrawn' : 'return.requested',
       aggregateType: 'parent_order', aggregateId: parent, aggregateVersion: 1,
       idempotencyKey: 'return:' + status + ':' + id, payload: { referenceId: id } });
+    if (status!=='withdrawn') await enqueueNotification(this.outbox,m,'return_requested',parent,id);
   }
 }

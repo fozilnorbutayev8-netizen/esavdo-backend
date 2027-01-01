@@ -3,6 +3,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import type { EntityManager } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { enqueueNotification } from '../notifications/notification-events.js';
 import { orderHasSettlementHold } from '../payments/seller-ledger-movements.js';
 import { OrderProjectionService } from './order-projection.service.js';
 
@@ -92,6 +93,7 @@ export class ShipmentDeliveryService {
       await this.projection.recomputeShipmentProgress(m,s.seller_order_id);
       await this.projection.recomputeParent(m,s.parent_order_id);
       await this.enqueue(m,s,'shipment.delivered','shipment:delivered:');
+      await enqueueNotification(this.outbox,m,'shipment_delivered',s.parent_order_id,s.id);
     });
   }
 
@@ -127,6 +129,7 @@ export class ShipmentDeliveryService {
           await this.projection.recomputeParent(m,scope.parent_order_id);
           await this.outbox.enqueue(m,{ eventType: 'seller.order_completed', aggregateType: 'parent_order', aggregateId: scope.parent_order_id,
             aggregateVersion: 1, idempotencyKey: 'seller:completed:' + row.id, payload: { referenceId: row.id } });
+          await enqueueNotification(this.outbox,m,'order_completed',scope.parent_order_id,row.id);
           return 'completed';
         });
         if (result === 'completed') completed++;

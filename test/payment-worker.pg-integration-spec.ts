@@ -21,6 +21,7 @@ import { CreateReturnDisputes1796410000000 } from '../src/database/migrations/17
 import { CreateSellerLedger1796420000000 } from '../src/database/migrations/1796420000000-CreateSellerLedger.js';
 import { AddSellerPayouts1796430000000 } from '../src/database/migrations/1796430000000-AddSellerPayouts.js';
 import { CreateFiscalDocuments1796440000000 } from '../src/database/migrations/1796440000000-CreateFiscalDocuments.js';
+import { CreateNotifications1796450000000 } from '../src/database/migrations/1796450000000-CreateNotifications.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -56,6 +57,11 @@ import type { PayoutProvider, PayoutResult, PayoutTransfer } from '../src/module
 import { FiscalDocumentService, FiscalPolicy, FiscalProviders, UnconfiguredFiscalPolicy,
   UnconfiguredFiscalProviders } from '../src/modules/fiscal/fiscal-document.service.js';
 import type { FiscalDecision, FiscalSource, FiscalProvider, FiscalRequest, FiscalResult } from '../src/modules/fiscal/fiscal-document.service.js';
+import { CenterOnlyNotificationPreferences, NotificationCenterService, NotificationPreferences, NotificationProviders,
+  UnconfiguredNotificationProviders } from '../src/modules/notifications/notification-center.service.js';
+import type { NotificationProvider, NotificationMessage, NotificationResult, NotificationRoute } from '../src/modules/notifications/notification-center.service.js';
+import { FinancialReportService } from '../src/modules/reporting/financial-report.service.js';
+import { enqueueNotification } from '../src/modules/notifications/notification-events.js';
 import type { RefundProviderAdapter, RefundRequest, RefundResult } from '../src/modules/payments/late-refund.service.js';
 import { PaymentProviderRegistry, PaymentWorkerOptions } from '../src/modules/payments/payment-provider.js';
 import type { PaymentProviderAdapter, PaymentProviderRequest, PaymentProviderResult } from '../src/modules/payments/payment-provider.js';
@@ -198,6 +204,30 @@ class FixtureFiscalProviders extends FiscalProviders {
   get(name: string) { return name==='test' ? this.adapter : undefined; }
 }
 
+class FixtureNotificationPreferences extends NotificationPreferences {
+  constructor(private readonly user: string) { super(); }
+  async routes(_m: EntityManager, user: string): Promise<NotificationRoute[]> {
+    return user===this.user ? [{ channel: 'sms', locale: 'uz', provider: 'test' }] : [];
+  }
+}
+class FixtureNotificationProvider implements NotificationProvider {
+  sends=0;
+  lookups=0;
+  result: 'pending' | 'sent' | 'mismatch' | 'unknown' | 'not_found' = 'pending';
+  private response(m: NotificationMessage): NotificationResult {
+    if (this.result==='unknown' || this.result==='not_found') return { kind: this.result };
+    return { kind: this.result==='mismatch' ? 'sent' : this.result, deliveryId: this.result==='mismatch' ? randomUUID() : m.deliveryId,
+      providerReference: 'ref-' + m.deliveryId };
+  }
+  async send(m: NotificationMessage) { this.sends++; return this.response(m); }
+  async lookup(m: NotificationMessage) { this.lookups++; return this.response(m); }
+}
+class FixtureNotificationProviders extends NotificationProviders {
+  constructor(readonly adapter: FixtureNotificationProvider) { super(); }
+  get configured() { return true; }
+  get(name: string, channel: string) { return name==='test' && channel==='sms' ? this.adapter : undefined; }
+}
+
 describe('Payment worker', () => {
   let dataSource: DataSource;
   let scoped: DataSource;
@@ -264,6 +294,9 @@ describe('Payment worker', () => {
       await new CreateFiscalDocuments1796440000000().up(runner);
       await new CreateFiscalDocuments1796440000000().down(runner);
       await new CreateFiscalDocuments1796440000000().up(runner);
+      await new CreateNotifications1796450000000().up(runner);
+      await new CreateNotifications1796450000000().down(runner);
+      await new CreateNotifications1796450000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -1403,5 +1436,89 @@ describe('Payment worker', () => {
     const [corrections]=await scoped.query("SELECT count(*) AS n,sum(amount) AS amount FROM fiscal_documents WHERE original_document_id=$1 AND status='issued'", [receipt.id]);
     expect(corrections.n).toBe('2');
     expect(BigInt(corrections.amount)).toBeLessThan(BigInt(receipt.amount));
+  },60_000);
+
+  it('projects localized notifications once and reconciles delivery attempts', async () => {
+    const order=await makeOrder(true);
+    await pay();
+    const outbox=new OutboxService(scoped);
+    const adapter=new FixtureNotificationProvider();
+    const center=new NotificationCenterService(scoped,outbox,new FixtureNotificationPreferences(order.buyer),new FixtureNotificationProviders(adapter));
+    expect(await center.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [count]=await scoped.query("SELECT count(*) AS n FROM notifications n JOIN outbox_events e ON e.id=n.source_event_id WHERE e.aggregate_id=$1", [order.parent]);
+    expect(count.n).toBe('3');
+    const buyer=await center.list(order.buyer,'uz');
+    expect(buyer.items).toHaveLength(1);
+    expect(buyer.items[0].text).toContain('to‘lov qabul qilindi');
+    expect((await center.list(order.buyer,'ru')).items[0].text).toContain('Оплата');
+    await committed((m) => enqueueNotification(outbox,m,'order_paid',order.parent,order.attempt));
+    await expect(center.markRead(order.sellerUser,buyer.items[0].id)).rejects.toThrow();
+    await center.markRead(order.buyer,buyer.items[0].id);
+    await center.markRead(order.buyer,buyer.items[0].id);
+    expect((await center.list(order.buyer,'en')).items[0].readAt).not.toBeNull();
+    await center.runBatch('test',1);
+    expect(adapter.sends).toBe(1);
+    const [delivery]=await scoped.query("SELECT id FROM notification_deliveries WHERE notification_id=$1", [buyer.items[0].id]);
+    const due=() => committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND status='ready'", [delivery.id]));
+    adapter.result='mismatch';
+    await due();
+    await center.runBatch('test',1);
+    const [pending]=await scoped.query('SELECT status FROM notification_deliveries WHERE id=$1', [delivery.id]);
+    expect(pending.status).toBe('processing');
+    adapter.result='sent';
+    await due();
+    await center.runBatch('test',1);
+    const attempts=await scoped.query('SELECT outcome FROM notification_delivery_attempts WHERE delivery_id=$1', [delivery.id]);
+    expect(attempts.map((a: { outcome: string }) => a.outcome).sort()).toEqual(['started','pending','started','unknown','started','sent'].sort());
+    expect([adapter.sends,adapter.lookups]).toEqual([1,2]);
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept-notify');
+    await center.runBatch('test',1);
+    const page=await center.list(order.buyer,'en',1);
+    expect(page.nextCursor).not.toBeNull();
+    const next=await center.list(order.buyer,'en',1,page.nextCursor!);
+    expect(next.items[0].id).not.toBe(page.items[0].id);
+    const defaultCenter=new NotificationCenterService(scoped,outbox,new CenterOnlyNotificationPreferences(),new UnconfiguredNotificationProviders());
+    expect(await defaultCenter.runBatch('test',1)).toEqual({ claimed: 0, errors: 0 });
+  },60_000);
+
+  it('retries a send only after a conclusive lookup absence', async () => {
+    const order=await makeOrder();
+    await pay();
+    const outbox=new OutboxService(scoped);
+    const adapter=new FixtureNotificationProvider();
+    const center=new NotificationCenterService(scoped,outbox,new FixtureNotificationPreferences(order.buyer),new FixtureNotificationProviders(adapter));
+    await center.runBatch('test',1);
+    adapter.result='unknown';
+    await center.runBatch('test',1);
+    const [delivery]=await scoped.query(`SELECT d.id FROM notification_deliveries d JOIN notifications n ON n.id=d.notification_id
+      WHERE n.user_id=$1 AND n.template_key='order_paid_buyer'`, [order.buyer]);
+    const due=() => committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND status='ready'", [delivery.id]));
+    adapter.result='not_found';
+    await due();
+    await center.runBatch('test',1);
+    const [pending]=await scoped.query('SELECT status FROM notification_deliveries WHERE id=$1', [delivery.id]);
+    expect(pending.status).toBe('pending');
+    adapter.result='sent';
+    await due();
+    await center.runBatch('test',1);
+    expect([adapter.sends,adapter.lookups]).toEqual([2,1]);
+    const [sent]=await scoped.query('SELECT status FROM notification_deliveries WHERE id=$1', [delivery.id]);
+    expect(sent.status).toBe('sent');
+  },60_000);
+
+  it('reports captured allocations and seller payout totals without changing balances', async () => {
+    const f=await payoutOrder();
+    await f.payouts.releaseDue();
+    await f.payouts.request(f.seller,'report','50');
+    await f.payouts.runBatch('test');
+    const reports=new FinancialReportService(scoped);
+    const parent=await reports.parent(f.order.parent);
+    expect(parent.payments).toHaveLength(1);
+    expect(parent.payments[0]).toMatchObject({ captured: parent.orderTotal, allocated: parent.orderTotal, differences: [] });
+    const seller=await reports.seller(f.seller);
+    expect(seller.payoutTotals).toEqual({ reserved: '0', paid: '50' });
+    expect(seller.balances).toMatchObject({ paid_out: '49', payout_fee: '1' });
+    expect(seller.settlement).toMatchObject({ pending: '0', blocked: '0', available: (BigInt(f.earned)-50n).toString(), debt: '0' });
+    expect(seller.differences).toEqual([]);
   },60_000);
 });

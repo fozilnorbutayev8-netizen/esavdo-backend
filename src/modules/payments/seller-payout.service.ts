@@ -3,6 +3,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import type { EntityManager } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { enqueueNotification } from '../notifications/notification-events.js';
 import type { OutboxLease } from '../outbox/outbox.service.js';
 import { moveLedger, orderBalances, orderHasSettlementHold } from './seller-ledger-movements.js';
 
@@ -251,6 +252,7 @@ export class SellerPayoutService {
       ]);
     }
     await m.query('UPDATE seller_payouts SET status=$2,provider_payout_id=$3,updated_at=clock_timestamp() WHERE id=$1', [p.id,status,providerId]);
+    await enqueueNotification(this.outbox,m,status==='succeeded' ? 'payout_succeeded' : status==='failed' ? 'payout_failed' : 'payout_cancelled',p.id,p.id);
   }
 
   private async hasDebt(m: EntityManager, seller: string) {

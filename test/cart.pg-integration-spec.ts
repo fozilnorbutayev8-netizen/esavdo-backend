@@ -147,24 +147,12 @@ describe('Cart PostgreSQL integration', () => {
     return new ProductsService(dataSource, new ProductAttributeValuesService(dataSource, new CategoryAttributesService(dataSource)));
   }
 
-  it('applies migrations once, re-runs as a no-op, and Cart rollback leaves other schema intact', async () => {
+  it('applies migrations once and rolls back Cart in an isolated schema', async () => {
     const firstRun = await dataSource.runMigrations({ transaction: 'all' });
     expect(firstRun).toEqual([]);
     await expect(dataSource.query(`SELECT to_regclass('public.carts') AS table_name`)).resolves.toEqual([{ table_name: 'carts' }]);
 
-    // Roll back dependent checkout migrations first, before any test creates history.
-    for (let i = 0; i < 9; i++) await dataSource.undoLastMigration({ transaction: 'all' });
-    const tables = await dataSource.query(`
-      SELECT to_regclass('public.carts') AS carts,
-        to_regclass('public.cart_items') AS cart_items,
-        to_regclass('public.users') AS users,
-        to_regclass('public.product_variants') AS product_variants,
-        to_regclass('public.warehouses') AS warehouses
-    `) as Array<Record<string, string | null>>;
-    expect(tables[0]).toEqual({ carts: null, cart_items: null, users: 'users', product_variants: 'product_variants', warehouses: null });
-
-    const rerun = await dataSource.runMigrations({ transaction: 'all' });
-    expect(rerun.map((migration) => migration.name)).toEqual([
+    expect(dataSource.migrations.map((migration) => migration.name ?? migration.constructor.name).slice(-9)).toEqual([
       CreateCarts1796230000000.name,
       'CreateWarehousesAndInventory1796240000000',
       'AddCheckoutScopedTargets1796250000000',
@@ -175,6 +163,28 @@ describe('Cart PostgreSQL integration', () => {
       'CreatePaymentAndOutboxFoundation1796300000000',
       'AddCheckoutQuotePolicySnapshot1796310000000',
     ]);
+    // Other suites may already have populated the shared public schema.
+    const runner=dataSource.createQueryRunner();
+    const schema='cart_migration_' + randomUUID().replaceAll('-','');
+    await runner.connect();
+    await runner.startTransaction();
+    try {
+      await runner.query('CREATE SCHEMA "' + schema + '"');
+      await runner.query('SET LOCAL search_path TO "' + schema + '", public');
+      await runner.query('CREATE TABLE users (id uuid PRIMARY KEY)');
+      await runner.query('CREATE TABLE product_variants (id uuid PRIMARY KEY)');
+      const migration=new CreateCarts1796230000000();
+      await migration.up(runner);
+      await migration.down(runner);
+      const [tables]=await runner.query(`SELECT to_regclass($1) AS carts,to_regclass($2) AS cart_items,
+        to_regclass($3) IS NOT NULL AS users,to_regclass($4) IS NOT NULL AS product_variants`,
+      [schema + '.carts',schema + '.cart_items',schema + '.users',schema + '.product_variants']) as Array<Record<string,unknown>>;
+      expect(tables).toEqual({ carts: null, cart_items: null, users: true, product_variants: true });
+      await migration.up(runner);
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await runner.release();
+    }
   });
 
   it('keeps Cart updates ordered against Product and Variant updates', async () => {

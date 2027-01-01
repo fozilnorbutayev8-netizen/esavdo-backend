@@ -4,6 +4,7 @@ import type { EntityManager } from 'typeorm';
 import { InventoryReservationService } from '../inventory/reservations/inventory-reservation.service.js';
 import { OrderProjectionService } from '../orders/order-projection.service.js';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { enqueueNotification } from '../notifications/notification-events.js';
 import type { OutboxLease, OutboxOutcome } from '../outbox/outbox.service.js';
 import { PaymentWorkerOptions } from './payment-provider.js';
 import type { PaymentProviderRequest, PaymentProviderResult } from './payment-provider.js';
@@ -72,6 +73,7 @@ export class PaymentWorkerStateService {
           ) as unknown[];
           if (!paid.length) throw new RetryAsLate();
           await this.writeAttempt(m,attempt,'succeeded','confirmed',result.transactionId);
+          await enqueueNotification(this.outbox,m,'order_paid',parent.id,attemptId);
           await this.outbox.enqueue(m,{ eventType: 'fiscal.payment_recorded', aggregateType: 'parent_order',
             aggregateId: parent.id, aggregateVersion: 1, idempotencyKey: 'fiscal:payment:' + attemptId, payload: { referenceId: attemptId } });
           await this.projection.activateAfterFullPayment(m,parent.id);
