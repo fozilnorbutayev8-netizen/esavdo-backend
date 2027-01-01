@@ -72,6 +72,8 @@ export class PaymentWorkerStateService {
           ) as unknown[];
           if (!paid.length) throw new RetryAsLate();
           await this.writeAttempt(m,attempt,'succeeded','confirmed',result.transactionId);
+          await this.outbox.enqueue(m,{ eventType: 'fiscal.payment_recorded', aggregateType: 'parent_order',
+            aggregateId: parent.id, aggregateVersion: 1, idempotencyKey: 'fiscal:payment:' + attemptId, payload: { referenceId: attemptId } });
           await this.projection.activateAfterFullPayment(m,parent.id);
           await this.reservations.applyPrepared(m,prepared);
           const allocations = await m.query('SELECT seller_order_id FROM payment_allocations WHERE payment_attempt_id=$1 ORDER BY seller_order_id',
@@ -156,6 +158,8 @@ export class PaymentWorkerStateService {
         throw new ConflictException('Retry payment result under the current order state');
       }
       await this.writeAttempt(m,attempt,'succeeded','late_success',result.transactionId);
+      await this.outbox.enqueue(m,{ eventType: 'fiscal.payment_recorded', aggregateType: 'parent_order',
+        aggregateId: parent.id, aggregateVersion: 1, idempotencyKey: 'fiscal:payment:' + attemptId, payload: { referenceId: attemptId } });
       if (parent.payment_status !== 'paid') {
         await m.query("UPDATE parent_orders SET payment_status='reconciliation_required',version=version+1,updated_at=clock_timestamp() WHERE id=$1", [parent.id]);
       }

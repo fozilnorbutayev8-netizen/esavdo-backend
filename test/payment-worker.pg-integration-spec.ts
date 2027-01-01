@@ -20,6 +20,7 @@ import { AddReturnRefunds1796400000000 } from '../src/database/migrations/179640
 import { CreateReturnDisputes1796410000000 } from '../src/database/migrations/1796410000000-CreateReturnDisputes.js';
 import { CreateSellerLedger1796420000000 } from '../src/database/migrations/1796420000000-CreateSellerLedger.js';
 import { AddSellerPayouts1796430000000 } from '../src/database/migrations/1796430000000-AddSellerPayouts.js';
+import { CreateFiscalDocuments1796440000000 } from '../src/database/migrations/1796440000000-CreateFiscalDocuments.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -52,6 +53,9 @@ import type { LedgerPolicyInput, LedgerQuote } from '../src/modules/payments/sel
 import { SellerPayoutPolicy, SellerPayoutProviders, SellerPayoutService, UnconfiguredSellerPayoutPolicy,
   UnconfiguredSellerPayoutProviders } from '../src/modules/payments/seller-payout.service.js';
 import type { PayoutProvider, PayoutResult, PayoutTransfer } from '../src/modules/payments/seller-payout.service.js';
+import { FiscalDocumentService, FiscalPolicy, FiscalProviders, UnconfiguredFiscalPolicy,
+  UnconfiguredFiscalProviders } from '../src/modules/fiscal/fiscal-document.service.js';
+import type { FiscalDecision, FiscalSource, FiscalProvider, FiscalRequest, FiscalResult } from '../src/modules/fiscal/fiscal-document.service.js';
 import type { RefundProviderAdapter, RefundRequest, RefundResult } from '../src/modules/payments/late-refund.service.js';
 import { PaymentProviderRegistry, PaymentWorkerOptions } from '../src/modules/payments/payment-provider.js';
 import type { PaymentProviderAdapter, PaymentProviderRequest, PaymentProviderResult } from '../src/modules/payments/payment-provider.js';
@@ -165,6 +169,35 @@ class FixturePayoutProviders extends SellerPayoutProviders {
   get(provider: string) { return provider==='test' ? this.adapter : undefined; }
 }
 
+class FixtureFiscalPolicy extends FiscalPolicy {
+  invalid=false;
+  get configured() { return true; }
+  evaluate(source: FiscalSource): FiscalDecision {
+    if (source.paymentCategory==='late_success') return { kind: 'skip', version: 'fixture-v1' };
+    return { kind: 'issue', version: 'fixture-v1', provider: 'test', data: { fixture: true },
+      allocations: source.allocations.map((a) => ({ sellerOrderId: a.sellerOrderId,
+        amount: this.invalid ? (BigInt(a.amount)+1n).toString() : a.amount, taxAmount: a.taxAmount ?? '0', details: {} })) };
+  }
+}
+class FixtureFiscalProvider implements FiscalProvider {
+  result: 'pending' | 'issued' | 'mismatch' = 'issued';
+  issues=0;
+  lookups=0;
+  private response(r: FiscalRequest): FiscalResult {
+    return { kind: this.result==='mismatch' ? 'issued' : this.result, documentId: r.documentId,
+      amount: this.result==='mismatch' ? '1' : r.amount, currency: r.currency,
+      providerDocumentId: 'doc-' + r.documentId, receiptNumber: this.result==='pending' ? null : 'receipt-' + r.documentId,
+      verificationReference: null };
+  }
+  async issue(r: FiscalRequest) { this.issues++; return this.response(r); }
+  async lookup(r: FiscalRequest) { this.lookups++; return this.response(r); }
+}
+class FixtureFiscalProviders extends FiscalProviders {
+  constructor(readonly adapter: FixtureFiscalProvider) { super(); }
+  get configured() { return true; }
+  get(name: string) { return name==='test' ? this.adapter : undefined; }
+}
+
 describe('Payment worker', () => {
   let dataSource: DataSource;
   let scoped: DataSource;
@@ -228,6 +261,9 @@ describe('Payment worker', () => {
       await new AddSellerPayouts1796430000000().up(runner);
       await new AddSellerPayouts1796430000000().down(runner);
       await new AddSellerPayouts1796430000000().up(runner);
+      await new CreateFiscalDocuments1796440000000().up(runner);
+      await new CreateFiscalDocuments1796440000000().down(runner);
+      await new CreateFiscalDocuments1796440000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -1270,5 +1306,102 @@ describe('Payment worker', () => {
     expect(f.adapter.initiations).toBe(0);
     expect(await f.payouts.request(f.seller,'full',f.earned)).toEqual({ id: payout.id, status: 'cancelled' });
     expect(await f.payouts.balance(f.seller)).toMatchObject({ available: '5', blocked: '0', paidOut: '0' });
+  },60_000);
+
+  it('issues one parent receipt and waits for it before a seller refund correction', async () => {
+    const order=await makeOrder(true);
+    await pay();
+    const outbox=new OutboxService(scoped);
+    const policy=new FixtureFiscalPolicy();
+    const adapter=new FixtureFiscalProvider();
+    const providers=new FixtureFiscalProviders(adapter);
+    const fiscal=new FiscalDocumentService(scoped,outbox,policy,providers);
+    expect(await new FiscalDocumentService(scoped,outbox,new UnconfiguredFiscalPolicy(),new UnconfiguredFiscalProviders()).runBatch('test'))
+      .toEqual({ claimed: 0, errors: 0 });
+    policy.invalid=true;
+    expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 1 });
+    const [none]=await scoped.query('SELECT count(*) AS n FROM fiscal_documents WHERE parent_order_id=$1', [order.parent]);
+    expect(none.n).toBe('0');
+    policy.invalid=false;
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='fiscal.payment_recorded'", [order.parent]));
+    expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    adapter.result='pending';
+    expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [receipt]=await scoped.query("SELECT id,status,amount FROM fiscal_documents WHERE parent_order_id=$1 AND kind='receipt'", [order.parent]);
+    const [alloc]=await scoped.query('SELECT count(*) AS n,sum(amount) AS amount FROM fiscal_allocations WHERE document_id=$1', [receipt.id]);
+    expect(alloc).toMatchObject({ n: '2', amount: receipt.amount });
+    expect(receipt.status).toBe('processing');
+    await decisions().reject(order.sellerOrder,order.sellerUser,'reject-fiscal','Unavailable');
+    const refunds=new LateRefundService(scoped,outbox,new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    await refunds.runBatch('test',1);
+    expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [waiting]=await scoped.query("SELECT error_category FROM outbox_events WHERE aggregate_id=$1 AND event_type='fiscal.refund_recorded'", [order.parent]);
+    expect(waiting.error_category).toBe('awaiting_fiscal_receipt');
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='fiscal.issue' AND status='ready'", [receipt.id]));
+    adapter.result='mismatch';
+    expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const [unresolved]=await scoped.query('SELECT status FROM fiscal_documents WHERE id=$1', [receipt.id]);
+    expect(unresolved.status).toBe('processing');
+    adapter.result='issued';
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='fiscal.issue' AND status='ready'", [receipt.id]));
+    await fiscal.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='fiscal.refund_recorded' AND status='ready'", [order.parent]));
+    await fiscal.runBatch('test',1);
+    await fiscal.runBatch('test',1);
+    const docs=await scoped.query('SELECT id,kind,status,original_document_id FROM fiscal_documents WHERE parent_order_id=$1 ORDER BY kind', [order.parent]);
+    expect(docs).toEqual([expect.objectContaining({ kind: 'correction', status: 'issued', original_document_id: receipt.id }),
+      expect.objectContaining({ kind: 'receipt', status: 'issued' })]);
+    expect(adapter.issues).toBe(2);
+    await expect(committed((m) => new CreateFiscalDocuments1796440000000().down(m.queryRunner!))).rejects.toThrow('Fiscal history exists');
+  },60_000);
+
+  it('records the approved skip decision for a late capture without issuing a receipt', async () => {
+    const order=await makeOrder();
+    const payment=worker(new FixtureProvider()).worker;
+    await payment.runBatch('test',1);
+    await expire(order.parent);
+    await expiry().expire(order.parent);
+    await payment.runBatch('test',1);
+    const outbox=new OutboxService(scoped);
+    const fiscal=new FiscalDocumentService(scoped,outbox,new FixtureFiscalPolicy(),
+      new FixtureFiscalProviders(new FixtureFiscalProvider()));
+    expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const refunds=new LateRefundService(scoped,outbox,new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    await refunds.runBatch('test',1);
+    expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    const decisions=await scoped.query('SELECT outcome FROM fiscal_decisions WHERE parent_order_id=$1', [order.parent]);
+    expect(decisions).toEqual([{ outcome: 'skip' },{ outcome: 'skip' }]);
+    const [docs]=await scoped.query('SELECT count(*) AS n FROM fiscal_documents WHERE parent_order_id=$1', [order.parent]);
+    expect(docs.n).toBe('0');
+  });
+
+  it('links separate partial return corrections to the original receipt', async () => {
+    const f=await payoutOrder();
+    const fiscal=new FiscalDocumentService(scoped,f.outbox,new FixtureFiscalPolicy(),new FixtureFiscalProviders(new FixtureFiscalProvider()));
+    await fiscal.runBatch('test',1);
+    await fiscal.runBatch('test',1);
+    const [receipt]=await scoped.query("SELECT id,amount FROM fiscal_documents WHERE parent_order_id=$1 AND kind='receipt'", [f.order.parent]);
+    const handling=new ReturnHandlingService(scoped,f.outbox,new ReturnRestockService());
+    const refunds=new LateRefundService(scoped,f.outbox,new RefundRegistry(new FixtureRefundProvider()));
+    for (const key of ['first','second']) {
+      const request=await f.open(key,1);
+      await handling.receive(request.returnId,f.order.sellerUser,'receive-' + key,f.shipment.warehouse_id);
+      await handling.inspect(request.returnId,f.order.sellerUser,'inspect-' + key,[{ orderItemId: f.item.id, sellable: 0, unsellable: 1, rejected: 0, condition: 'Accepted' }]);
+      await new ReturnRefundService(scoped,f.outbox,new FixtureReturnRefundPolicy()).runBatch('test');
+      await refunds.runBatch('test',1);
+      await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [f.order.parent]));
+      await refunds.runBatch('test',1);
+      expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+      expect(await fiscal.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    }
+    const [corrections]=await scoped.query("SELECT count(*) AS n,sum(amount) AS amount FROM fiscal_documents WHERE original_document_id=$1 AND status='issued'", [receipt.id]);
+    expect(corrections.n).toBe('2');
+    expect(BigInt(corrections.amount)).toBeLessThan(BigInt(receipt.amount));
   },60_000);
 });

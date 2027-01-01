@@ -217,6 +217,8 @@ export class LateRefundService {
         await m.query("UPDATE refund_attempts SET status='succeeded',provider_refund_id=$2,updated_at=clock_timestamp() WHERE id=$1",
           [row.attempt_id,verified.providerRefundId]);
         await m.query("UPDATE refunds SET status='succeeded',updated_at=clock_timestamp() WHERE id=$1", [row.id]);
+        await this.outbox.enqueue(m,{ eventType: 'fiscal.refund_recorded', aggregateType: 'parent_order',
+          aggregateId: row.parent_order_id, aggregateVersion: 1, idempotencyKey: 'fiscal:refund:' + row.id, payload: { referenceId: row.id } });
         if (['seller_rejected','seller_timeout','return'].includes(row.reason)) {
           await this.outbox.enqueue(m,{ eventType: 'seller.ledger_refund_required', aggregateType: 'parent_order', aggregateId: row.parent_order_id,
             aggregateVersion: 1, idempotencyKey: 'seller:ledger-refund:' + row.id, payload: { referenceId: row.id } });
