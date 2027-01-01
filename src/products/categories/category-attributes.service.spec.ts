@@ -62,15 +62,35 @@ describe('CategoryAttributesService', () => {
   });
 
   it('resets an explicit override to null and preserves existing values on duplicate attachment', async () => {
-    const query = vi.fn()
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([{ id: 'link-1', isRequired: null }])
-      .mockResolvedValueOnce([{ id: 'link-1' }])
-      .mockResolvedValueOnce([{ id: 'link-1', isRequired: null }]);
-    const service = new CategoryAttributesService({ query } as unknown as DataSource);
+    let link: { id: string; isRequired: boolean | null } | undefined;
+    const query = vi.fn(async (sql: string, parameters: unknown[]) => {
+      if (sql.includes('WITH RECURSIVE category_chain')) return [{ id: 'category-1' }];
+      if (sql.includes('FROM categories') && sql.includes('FOR UPDATE')) {
+        return [{ id: 'category-1', parent_id: null, is_active: true }];
+      }
+      if (sql.includes('FROM attribute_definitions')) return [{ id: 'attribute-1' }];
+      if (sql.includes('INSERT INTO category_attributes')) {
+        link ??= { id: 'link-1', isRequired: parameters[2] as boolean | null };
+        return [];
+      }
+      if (sql.includes('SELECT id FROM category_attributes')) return link ? [link] : [];
+      if (sql.includes('UPDATE category_attributes')) {
+        if (link) link.isRequired = parameters[2] as boolean | null;
+        return [];
+      }
+      if (sql.includes('FROM category_attributes')) return link ? [{ ...link }] : [];
+      throw new Error(`Unexpected query: ${sql}`);
+    });
+    const manager = { query };
+    const transaction = async (callback: (executor: typeof manager) => Promise<unknown>) => callback(manager);
+    const service = new CategoryAttributesService({ transaction } as unknown as DataSource);
     await service.create('category-1', { attributeDefinitionId: 'attribute-1', isRequired: true });
-    await service.update('category-1', 'attribute-1', { isRequired: null });
-    expect(String(query.mock.calls[0]?.[0])).toContain('ON CONFLICT (category_id, attribute_definition_id) DO NOTHING');
-    expect(query.mock.calls[2]?.[1]).toEqual(['category-1', 'attribute-1', null]);
+    await expect(service.create('category-1', { attributeDefinitionId: 'attribute-1', isRequired: false }))
+      .resolves.toMatchObject({ isRequired: true });
+    await expect(service.update('category-1', 'attribute-1', { isRequired: null }))
+      .resolves.toMatchObject({ isRequired: null });
+    expect(query.mock.calls.some(([sql]) => sql.includes('ON CONFLICT (category_id, attribute_definition_id) DO NOTHING'))).toBe(true);
+    expect(query.mock.calls.find(([sql]) => sql.includes('UPDATE category_attributes'))?.[1])
+      .toEqual(['category-1', 'attribute-1', null]);
   });
 });
