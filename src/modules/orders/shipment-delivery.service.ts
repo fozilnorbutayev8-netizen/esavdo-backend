@@ -3,6 +3,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import type { EntityManager } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
+import { orderHasSettlementHold } from '../payments/seller-ledger-movements.js';
 import { OrderProjectionService } from './order-projection.service.js';
 
 export type DeliveryEvidence = {
@@ -29,6 +30,13 @@ export abstract class CompletionClearance {
 @Injectable()
 export class UnconfiguredCompletionClearance extends CompletionClearance {
   async isClear(): Promise<boolean> { return false; }
+}
+
+@Injectable()
+export class LedgerCompletionClearance extends CompletionClearance {
+  async isClear(m: EntityManager, _parentId: string, sellerOrderId: string): Promise<boolean> {
+    return !await orderHasSettlementHold(m,sellerOrderId);
+  }
 }
 
 type ShipmentScope = { id: string; parent_order_id: string; seller_order_id: string; status: string; courier_reference: string | null };

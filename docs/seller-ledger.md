@@ -15,8 +15,8 @@ commission and partial-refund rounding require approved policy and test vectors.
 The worker leaves events unclaimed until that policy is connected. The fixture
 policy in tests is not a production policy.
 
-This foundation only posts pending earnings and reversals. Holds, release to
-available, payout and reversals after release belong to M8. Existing paid orders
+M8 adds settlement, payout and reversals after release. See
+`docs/seller-payouts.md` for the current behavior. Existing paid orders
 created before earning events were introduced need a separately reviewed
 backfill before any rollout. No production migration or backfill was run.
 

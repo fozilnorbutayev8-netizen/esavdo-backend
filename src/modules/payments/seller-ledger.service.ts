@@ -3,6 +3,7 @@ import { isUUID } from 'class-validator';
 import { DataSource } from 'typeorm';
 import { OutboxService } from '../outbox/outbox.service.js';
 import type { OutboxLease } from '../outbox/outbox.service.js';
+import { orderBalances } from './seller-ledger-movements.js';
 
 type Amounts = { sourceAmount: string; sellerAmount: string; commissionAmount: string; excludedAmount: string };
 export type LedgerComponent = Amounts & { kind: 'item' | 'delivery' | 'tax'; orderItemId: string | null };
@@ -134,16 +135,27 @@ export class SellerLedgerService {
         BigInt(amounts.excludedAmount)+BigInt(prior.excluded_amount)>BigInt(original.excluded_amount))) throw new ConflictException('Reversal exceeds original earning');
       await m.query('INSERT INTO seller_ledger_accounts (seller_profile_id) VALUES ($1) ON CONFLICT DO NOTHING', [scope.seller_profile_id]);
       await m.query('SELECT seller_profile_id FROM seller_ledger_accounts WHERE seller_profile_id=$1 FOR UPDATE', [scope.seller_profile_id]);
-      const [balance] = await m.query(`SELECT coalesce(sum(CASE WHEN direction='credit' THEN amount ELSE -amount END),0) AS amount
-        FROM seller_ledger_entries WHERE seller_profile_id=$1 AND bucket='pending'`, [scope.seller_profile_id]) as Array<{ amount: string }>;
-      if (kind==='refund_reversal' && BigInt(balance.amount)<BigInt(amounts.sellerAmount)) throw new ConflictException('Pending balance is insufficient');
+      const balances = await orderBalances(m,scope.seller_profile_id);
+      const balance = balances.get(sellerOrder);
       const [calculation] = await m.query(`INSERT INTO seller_ledger_calculations (parent_order_id,seller_order_id,seller_profile_id,payment_attempt_id,
         refund_id,kind,policy_version,commission_policy_version,commission_rate_bps,source_amount,seller_amount,commission_amount,excluded_amount,breakdown)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb) RETURNING id`,
       [lease.aggregate_id,sellerOrder,scope.seller_profile_id,payment,refundId,kind,quote.version,scope.commission_policy_version,
         scope.commission_rate_snapshot,amounts.sourceAmount,amounts.sellerAmount,amounts.commissionAmount,amounts.excludedAmount,JSON.stringify(quote.components)]) as Array<{ id: string }>;
-      await m.query(`INSERT INTO seller_ledger_entries (seller_profile_id,calculation_id,bucket,direction,amount) VALUES ($1,$2,'pending',$3,$4)`,
-        [scope.seller_profile_id,calculation.id,kind==='earning' ? 'credit' : 'debit',amounts.sellerAmount]);
+      const amount = BigInt(amounts.sellerAmount);
+      const pending = kind==='earning' ? amount : (balance?.pending ?? 0n)<amount ? (balance?.pending ?? 0n) : amount;
+      const remaining = amount-pending;
+      const available = remaining<(balance?.available ?? 0n) ? remaining : (balance?.available ?? 0n);
+      const legs = [
+        { bucket: 'pending', amount: pending, direction: kind==='earning' ? 'credit' : 'debit' },
+        { bucket: 'available', amount: available, direction: 'debit' },
+        { bucket: 'debt', amount: remaining-available, direction: 'debit' },
+      ];
+      for (const leg of legs) {
+        if (leg.amount===0n && leg.bucket!=='pending') continue;
+        await m.query(`INSERT INTO seller_ledger_entries (seller_profile_id,calculation_id,bucket,direction,amount) VALUES ($1,$2,$3,$4,$5)`,
+          [scope.seller_profile_id,calculation.id,leg.bucket,leg.direction,leg.amount.toString()]);
+      }
       await this.outbox.finish(m,lease,{ status: 'processed' });
     });
   }

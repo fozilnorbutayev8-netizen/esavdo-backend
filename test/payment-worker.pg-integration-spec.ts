@@ -19,6 +19,7 @@ import { AddReturnHandling1796390000000 } from '../src/database/migrations/17963
 import { AddReturnRefunds1796400000000 } from '../src/database/migrations/1796400000000-AddReturnRefunds.js';
 import { CreateReturnDisputes1796410000000 } from '../src/database/migrations/1796410000000-CreateReturnDisputes.js';
 import { CreateSellerLedger1796420000000 } from '../src/database/migrations/1796420000000-CreateSellerLedger.js';
+import { AddSellerPayouts1796430000000 } from '../src/database/migrations/1796430000000-AddSellerPayouts.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -30,7 +31,7 @@ import { PaymentExpiryService } from '../src/modules/orders/payment-expiry.servi
 import { SellerOrderDecisionService } from '../src/modules/orders/seller-order-decision.service.js';
 import { SellerPreparationService } from '../src/modules/orders/seller-preparation.service.js';
 import { ShipmentAllocationService } from '../src/modules/orders/shipment-allocation.service.js';
-import { CompletionClearance, DeliveryEvidenceReader, ShipmentDeliveryService, UnconfiguredCompletionClearance,
+import { CompletionClearance, DeliveryEvidenceReader, ShipmentDeliveryService, LedgerCompletionClearance, UnconfiguredCompletionClearance,
   UnconfiguredDeliveryEvidenceReader } from '../src/modules/orders/shipment-delivery.service.js';
 import type { DeliveryEvidence } from '../src/modules/orders/shipment-delivery.service.js';
 import { ReturnEligibilityPolicy, ReturnRequestService, UnconfiguredReturnEligibilityPolicy } from '../src/modules/orders/return-request.service.js';
@@ -48,6 +49,9 @@ import { ReturnRefundPolicy, ReturnRefundService, UnconfiguredReturnRefundPolicy
 import type { ReturnRefundInput, ReturnRefundQuote } from '../src/modules/payments/return-refund.service.js';
 import { SellerLedgerPolicy, SellerLedgerService, UnconfiguredSellerLedgerPolicy } from '../src/modules/payments/seller-ledger.service.js';
 import type { LedgerPolicyInput, LedgerQuote } from '../src/modules/payments/seller-ledger.service.js';
+import { SellerPayoutPolicy, SellerPayoutProviders, SellerPayoutService, UnconfiguredSellerPayoutPolicy,
+  UnconfiguredSellerPayoutProviders } from '../src/modules/payments/seller-payout.service.js';
+import type { PayoutProvider, PayoutResult, PayoutTransfer } from '../src/modules/payments/seller-payout.service.js';
 import type { RefundProviderAdapter, RefundRequest, RefundResult } from '../src/modules/payments/late-refund.service.js';
 import { PaymentProviderRegistry, PaymentWorkerOptions } from '../src/modules/payments/payment-provider.js';
 import type { PaymentProviderAdapter, PaymentProviderRequest, PaymentProviderResult } from '../src/modules/payments/payment-provider.js';
@@ -140,6 +144,27 @@ class FixtureSellerLedgerPolicy extends SellerLedgerPolicy {
   }
 }
 
+class FixturePayoutPolicy extends SellerPayoutPolicy {
+  get configured() { return true; }
+  async terms() { return { version: 'fixture-v1', fee: '1', provider: 'test', destinationReference: 'fixture-bank' }; }
+}
+class FixturePayoutProvider implements PayoutProvider {
+  result: 'pending' | 'succeeded' | 'failed' | 'unknown' | 'not_found' = 'succeeded';
+  initiations=0;
+  lookups=0;
+  private response(r: PayoutTransfer): PayoutResult {
+    if (this.result==='unknown' || this.result==='not_found') return { kind: this.result };
+    return { kind: this.result, payoutId: r.payoutId, amount: r.amount, currency: r.currency, providerPayoutId: 'test-' + r.payoutId };
+  }
+  async initiate(r: PayoutTransfer) { this.initiations++; return this.response(r); }
+  async lookup(r: PayoutTransfer) { this.lookups++; return this.response(r); }
+}
+class FixturePayoutProviders extends SellerPayoutProviders {
+  constructor(readonly adapter: FixturePayoutProvider) { super(); }
+  get configured() { return true; }
+  get(provider: string) { return provider==='test' ? this.adapter : undefined; }
+}
+
 describe('Payment worker', () => {
   let dataSource: DataSource;
   let scoped: DataSource;
@@ -200,6 +225,9 @@ describe('Payment worker', () => {
       await new CreateSellerLedger1796420000000().up(runner);
       await new CreateSellerLedger1796420000000().down(runner);
       await new CreateSellerLedger1796420000000().up(runner);
+      await new AddSellerPayouts1796430000000().up(runner);
+      await new AddSellerPayouts1796430000000().down(runner);
+      await new AddSellerPayouts1796430000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -1106,4 +1134,141 @@ describe('Payment worker', () => {
       sum(commission_amount) FILTER (WHERE kind='refund_reversal') AS reversed FROM seller_ledger_calculations WHERE seller_order_id=$1`, [order.sellerOrder]);
     expect(commission.reversed).toBe(commission.earned);
   });
+
+  async function payoutOrder() {
+    const order=await makeOrder();
+    await pay();
+    const outbox=new OutboxService(scoped);
+    const ledger=new SellerLedgerService(scoped,outbox,new FixtureSellerLedgerPolicy());
+    expect(await ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans=shipments();
+    const prep=new SellerPreparationService(scoped,new OrderProjectionService(),outbox,plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment]=await scoped.query('SELECT id,warehouse_id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    const [item]=await scoped.query('SELECT id FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    await plans.pickup(shipment.id);
+    const evidence=new FixtureDeliveryEvidence();
+    const proof='payout-proof-' + shipment.id;
+    evidence.proofs.set(proof,{ shipmentId: shipment.id, reference: proof, kind: 'buyer_confirmation' });
+    const delivery=new ShipmentDeliveryService(scoped,new OrderProjectionService(),outbox,evidence,new LedgerCompletionClearance());
+    await delivery.confirm(shipment.id,proof);
+    await committed(async (m) => {
+      await m.query('ALTER TABLE shipments DISABLE TRIGGER protect_shipment');
+      await m.query("UPDATE shipments SET delivered_at=clock_timestamp()-interval '4 days' WHERE id=$1", [shipment.id]);
+      await m.query('ALTER TABLE shipments ENABLE TRIGGER protect_shipment');
+    });
+    expect(await delivery.completeDue()).toEqual({ completed: 1, blocked: 0, errors: 0 });
+    const [seller]=await scoped.query("SELECT seller_profile_id,seller_amount FROM seller_ledger_calculations WHERE seller_order_id=$1 AND kind='earning'", [order.sellerOrder]);
+    const adapter=new FixturePayoutProvider();
+    const providers=new FixturePayoutProviders(adapter);
+    const payouts=new SellerPayoutService(scoped,outbox,new FixturePayoutPolicy(),providers);
+    const returns=new ReturnRequestService(scoped,outbox,new FixtureReturnPolicy());
+    const open= (key: string, quantity: number) => returns.open({ buyerId: order.buyer, parentId: order.parent,
+      shipmentId: shipment.id, key, reason: 'Return', items: [{ orderItemId: item.id, quantity }] });
+    return { order, outbox, ledger, seller: seller.seller_profile_id as string, earned: seller.seller_amount as string,
+      adapter, providers, payouts, returns, open, shipment, item };
+  }
+
+  it('holds disputed funds, serializes payout requests and restores a failed reservation once', async () => {
+    const f=await payoutOrder();
+    const hold=await f.open('hold',1);
+    expect(await committed((m) => new LedgerCompletionClearance().isClear(m,f.order.parent,f.order.sellerOrder))).toBe(false);
+    expect(await f.payouts.releaseDue()).toEqual({ released: 0, blocked: 1, errors: 0 });
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ pending: '0', blocked: f.earned, available: '0' });
+    await f.returns.withdraw(f.order.buyer,hold.returnId,'withdraw');
+    expect(await f.payouts.releaseDue()).toEqual({ released: 1, blocked: 0, errors: 0 });
+    const disabled=new SellerPayoutService(scoped,f.outbox,new UnconfiguredSellerPayoutPolicy(),new UnconfiguredSellerPayoutProviders());
+    await expect(disabled.request(f.seller,'disabled','10')).rejects.toThrow();
+    const requests=await Promise.all([f.payouts.request(f.seller,'same','50'),f.payouts.request(f.seller,'same','50')]);
+    expect(requests[0]).toEqual(requests[1]);
+    await expect(f.payouts.request(f.seller,'same','51')).rejects.toThrow();
+    await expect(f.payouts.request(f.seller,'too-much',f.earned)).rejects.toThrow();
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ pending: '0', blocked: '50',
+      available: (BigInt(f.earned)-50n).toString() });
+    const lateHold=await f.open('late-hold',1);
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ available: '0', blocked: f.earned });
+    expect(await f.payouts.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    expect(f.adapter.initiations).toBe(0);
+    await f.returns.withdraw(f.order.buyer,lateHold.returnId,'withdraw-late');
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND status='ready'", [requests[0].id]));
+    f.adapter.result='pending';
+    expect(await f.payouts.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    expect(f.adapter.initiations).toBe(1);
+    f.adapter.result='failed';
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND status='ready'", [requests[0].id]));
+    expect(await f.payouts.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ blocked: '0', available: f.earned, paidOut: '0' });
+    expect(await f.payouts.runBatch('test')).toEqual({ claimed: 0, errors: 0 });
+    await expect(committed((m) => new AddSellerPayouts1796430000000().down(m.queryRunner!))).rejects.toThrow('Seller payout history exists');
+  },60_000);
+
+  it('records a post-payout refund as debt and keeps paid history unchanged', async () => {
+    const f=await payoutOrder();
+    expect(await f.payouts.releaseDue()).toEqual({ released: 1, blocked: 0, errors: 0 });
+    const payout=await f.payouts.request(f.seller,'full',f.earned);
+    expect(await f.payouts.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ paidOut: (BigInt(f.earned)-1n).toString(), payoutFees: '1', available: '0', blocked: '0' });
+    const request=await f.open('return-full',2);
+    const handling=new ReturnHandlingService(scoped,f.outbox,new ReturnRestockService());
+    await handling.receive(request.returnId,f.order.sellerUser,'receive',f.shipment.warehouse_id);
+    await handling.inspect(request.returnId,f.order.sellerUser,'inspect',[{ orderItemId: f.item.id, sellable: 0, unsellable: 2, rejected: 0, condition: 'Accepted' }]);
+    await new ReturnRefundService(scoped,f.outbox,new FixtureReturnRefundPolicy()).runBatch('test');
+    const refunds=new LateRefundService(scoped,f.outbox,new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [f.order.parent]));
+    await refunds.runBatch('test',1);
+    expect(await f.ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    const [reversal]=await scoped.query("SELECT seller_amount FROM seller_ledger_calculations WHERE seller_order_id=$1 AND kind='refund_reversal'", [f.order.sellerOrder]);
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ paidOut: (BigInt(f.earned)-1n).toString(), payoutFees: '1', debt: reversal.seller_amount, available: '0' });
+    expect(await f.payouts.request(f.seller,'full',f.earned)).toEqual({ id: payout.id, status: 'succeeded' });
+  },60_000);
+
+  it('nets refund debt against returned reservations before the next payout', async () => {
+    const f=await payoutOrder();
+    await f.payouts.releaseDue();
+    const first=await f.payouts.request(f.seller,'first','50');
+    f.adapter.result='pending';
+    await f.payouts.runBatch('test');
+    const request=await f.open('return-all',2);
+    const handling=new ReturnHandlingService(scoped,f.outbox,new ReturnRestockService());
+    await handling.receive(request.returnId,f.order.sellerUser,'receive',f.shipment.warehouse_id);
+    await handling.inspect(request.returnId,f.order.sellerUser,'inspect',[{ orderItemId: f.item.id, sellable: 0, unsellable: 2, rejected: 0, condition: 'Accepted' }]);
+    await new ReturnRefundService(scoped,f.outbox,new FixtureReturnRefundPolicy()).runBatch('test');
+    const refunds=new LateRefundService(scoped,f.outbox,new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [f.order.parent]));
+    await refunds.runBatch('test',1);
+    expect(await f.ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    f.adapter.result='failed';
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND status='ready'", [first.id]));
+    await f.payouts.runBatch('test');
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ available: '5', debt: '45', blocked: '0' });
+    await f.payouts.request(f.seller,'netted','5');
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ available: '0', debt: '0', blocked: '5' });
+    f.adapter.result='succeeded';
+    await f.payouts.runBatch('test');
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ paidOut: '4', payoutFees: '1', debt: '0', blocked: '0' });
+  },60_000);
+
+  it('cancels an uninitiated payout when a refund creates debt', async () => {
+    const f=await payoutOrder();
+    await f.payouts.releaseDue();
+    const payout=await f.payouts.request(f.seller,'full',f.earned);
+    const request=await f.open('return-all',2);
+    const handling=new ReturnHandlingService(scoped,f.outbox,new ReturnRestockService());
+    await handling.receive(request.returnId,f.order.sellerUser,'receive',f.shipment.warehouse_id);
+    await handling.inspect(request.returnId,f.order.sellerUser,'inspect',[{ orderItemId: f.item.id, sellable: 0, unsellable: 2, rejected: 0, condition: 'Accepted' }]);
+    await new ReturnRefundService(scoped,f.outbox,new FixtureReturnRefundPolicy()).runBatch('test');
+    const refunds=new LateRefundService(scoped,f.outbox,new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [f.order.parent]));
+    await refunds.runBatch('test',1);
+    await f.ledger.runBatch('test');
+    expect(await f.payouts.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    expect(f.adapter.initiations).toBe(0);
+    expect(await f.payouts.request(f.seller,'full',f.earned)).toEqual({ id: payout.id, status: 'cancelled' });
+    expect(await f.payouts.balance(f.seller)).toMatchObject({ available: '5', blocked: '0', paidOut: '0' });
+  },60_000);
 });
