@@ -5,6 +5,7 @@ import { PaymentWorkerRootModule } from './modules/payments/payment-worker-root.
 import { PaymentExpiryService } from './modules/orders/payment-expiry.service.js';
 import { LateRefundService } from './modules/payments/late-refund.service.js';
 import { ReturnRefundService } from './modules/payments/return-refund.service.js';
+import { SellerLedgerService } from './modules/payments/seller-ledger.service.js';
 import { SellerOrderDecisionService } from './modules/orders/seller-order-decision.service.js';
 import { ShipmentAllocationService } from './modules/orders/shipment-allocation.service.js';
 import { ShipmentDeliveryService } from './modules/orders/shipment-delivery.service.js';
@@ -20,6 +21,7 @@ async function main() {
     const expiry = app.get(PaymentExpiryService);
     const refunds = app.get(LateRefundService);
     const returnRefunds = app.get(ReturnRefundService);
+    const ledger = app.get(SellerLedgerService);
     const sellers = app.get(SellerOrderDecisionService);
     const shipments = app.get(ShipmentAllocationService);
     const deliveries = app.get(ShipmentDeliveryService);
@@ -31,7 +33,8 @@ async function main() {
       const completion = await deliveries.completeDue();
       const returnRefund = await returnRefunds.runBatch(owner,1);
       const refund = await refunds.runBatch(owner,1);
-      if (expired.errors || decisions.errors || assignments.errors || completion.errors || returnRefund.errors || refund.errors) log.warn('Lifecycle batch had recoverable errors');
+      const accounting = await ledger.runBatch(owner,10);
+      if (expired.errors || decisions.errors || assignments.errors || completion.errors || returnRefund.errors || refund.errors || accounting.errors) log.warn('Lifecycle batch had recoverable errors');
       if (!stopping) await new Promise<void>((resolve) => setTimeout(resolve,1000));
     }
   } finally {

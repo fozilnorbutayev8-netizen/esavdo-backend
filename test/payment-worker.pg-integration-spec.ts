@@ -18,6 +18,7 @@ import { CreateReturnRequests1796380000000 } from '../src/database/migrations/17
 import { AddReturnHandling1796390000000 } from '../src/database/migrations/1796390000000-AddReturnHandling.js';
 import { AddReturnRefunds1796400000000 } from '../src/database/migrations/1796400000000-AddReturnRefunds.js';
 import { CreateReturnDisputes1796410000000 } from '../src/database/migrations/1796410000000-CreateReturnDisputes.js';
+import { CreateSellerLedger1796420000000 } from '../src/database/migrations/1796420000000-CreateSellerLedger.js';
 import { CheckoutOrchestrationService } from '../src/modules/checkout/checkout-orchestration.service.js';
 import { CheckoutValidationService } from '../src/modules/checkout/checkout-validation.service.js';
 import { CheckoutPolicy } from '../src/modules/checkout/checkout-policy.js';
@@ -45,6 +46,8 @@ import { PaymentWorkerStateService } from '../src/modules/payments/payment-worke
 import { LateRefundService, RefundProviderRegistry } from '../src/modules/payments/late-refund.service.js';
 import { ReturnRefundPolicy, ReturnRefundService, UnconfiguredReturnRefundPolicy } from '../src/modules/payments/return-refund.service.js';
 import type { ReturnRefundInput, ReturnRefundQuote } from '../src/modules/payments/return-refund.service.js';
+import { SellerLedgerPolicy, SellerLedgerService, UnconfiguredSellerLedgerPolicy } from '../src/modules/payments/seller-ledger.service.js';
+import type { LedgerPolicyInput, LedgerQuote } from '../src/modules/payments/seller-ledger.service.js';
 import type { RefundProviderAdapter, RefundRequest, RefundResult } from '../src/modules/payments/late-refund.service.js';
 import { PaymentProviderRegistry, PaymentWorkerOptions } from '../src/modules/payments/payment-provider.js';
 import type { PaymentProviderAdapter, PaymentProviderRequest, PaymentProviderResult } from '../src/modules/payments/payment-provider.js';
@@ -115,6 +118,28 @@ class FixtureDisputeResolutions extends DisputeResolutionReader {
   async confirmed(_id: string, reference: string): Promise<DisputeResolution | null> { return this.records.get(reference) ?? null; }
 }
 
+class FixtureSellerLedgerPolicy extends SellerLedgerPolicy {
+  get configured() { return true; }
+  calculate(input: LedgerPolicyInput): LedgerQuote {
+    const component = (kind: 'item' | 'delivery' | 'tax', orderItemId: string | null, amount: string) => {
+      const source = BigInt(amount);
+      const original = input.original?.components.find((c) => c.kind===kind && c.orderItemId===orderItemId);
+      const prior = input.priorComponents.filter((c) => c.kind===kind && c.orderItemId===orderItemId);
+      const priorSource = prior.reduce((sum,c) => sum+BigInt(c.sourceAmount),0n);
+      const priorCommission = prior.reduce((sum,c) => sum+BigInt(c.commissionAmount),0n);
+      const commission = kind!=='item' ? 0n : original && source+priorSource===BigInt(original.sourceAmount)
+        ? BigInt(original.commissionAmount)-priorCommission : source*BigInt(input.rateBps)/10000n;
+      const excluded = kind==='tax' ? source : 0n;
+      return { kind, orderItemId, sourceAmount: amount, sellerAmount: (source-commission-excluded).toString(),
+        commissionAmount: commission.toString(), excludedAmount: excluded.toString() };
+    };
+    return { version: 'fixture-item-only-v1', components: [
+      ...input.items.map((i) => component('item',i.orderItemId,i.amount)),
+      component('delivery',null,input.deliveryAmount), component('tax',null,input.taxAmount ?? '0'),
+    ] };
+  }
+}
+
 describe('Payment worker', () => {
   let dataSource: DataSource;
   let scoped: DataSource;
@@ -172,6 +197,9 @@ describe('Payment worker', () => {
       await new CreateReturnDisputes1796410000000().up(runner);
       await new CreateReturnDisputes1796410000000().down(runner);
       await new CreateReturnDisputes1796410000000().up(runner);
+      await new CreateSellerLedger1796420000000().up(runner);
+      await new CreateSellerLedger1796420000000().down(runner);
+      await new CreateSellerLedger1796420000000().up(runner);
       await runner.commitTransaction();
     } finally { await close(runner); }
     scoped = {
@@ -993,5 +1021,89 @@ describe('Payment worker', () => {
     const [done] = await scoped.query('SELECT status FROM return_requests WHERE id=$1', [request.returnId]);
     expect(done.status).toBe('resolved');
     await expect(committed((m) => new CreateReturnDisputes1796410000000().down(m.queryRunner!))).rejects.toThrow('Dispute history exists');
+  });
+  it('posts a pending earning once and reverses it after a seller cancellation refund', async () => {
+    const order = await makeOrder();
+    await pay();
+    const outbox = new OutboxService(scoped);
+    const [seller] = await scoped.query('SELECT seller_profile_id FROM seller_orders WHERE id=$1', [order.sellerOrder]);
+    const disabled = new SellerLedgerService(scoped,outbox,new UnconfiguredSellerLedgerPolicy());
+    expect(await disabled.runBatch('test')).toEqual({ claimed: 0, errors: 0 });
+    const ledger = new SellerLedgerService(scoped,outbox,new FixtureSellerLedgerPolicy());
+    expect(await ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    const [earning] = await scoped.query("SELECT source_amount,seller_amount,commission_amount FROM seller_ledger_calculations WHERE seller_order_id=$1 AND kind='earning'", [order.sellerOrder]);
+    expect(BigInt(earning.source_amount)).toBe(BigInt(earning.seller_amount)+BigInt(earning.commission_amount));
+    expect(await ledger.pendingBalance(seller.seller_profile_id)).toBe(earning.seller_amount);
+    expect(await ledger.runBatch('test')).toEqual({ claimed: 0, errors: 0 });
+    await decisions().reject(order.sellerOrder,order.sellerUser,'reject','Unavailable');
+    const refunds = new LateRefundService(scoped,outbox,new RefundRegistry(new FixtureRefundProvider()));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    expect(await refunds.runBatch('test',1)).toEqual({ claimed: 1, errors: 0 });
+    expect(await ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    expect(await ledger.pendingBalance(seller.seller_profile_id)).toBe('0');
+    const [entries] = await scoped.query('SELECT count(*) AS n FROM seller_ledger_entries WHERE seller_profile_id=$1', [seller.seller_profile_id]);
+    expect(entries.n).toBe('2');
+    await expect(committed((m) => m.query('DELETE FROM seller_ledger_entries WHERE seller_profile_id=$1', [seller.seller_profile_id]))).rejects.toThrow();
+    await expect(committed((m) => new CreateSellerLedger1796420000000().down(m.queryRunner!))).rejects.toThrow('Seller ledger history exists');
+  });
+  it('reverses only the accepted return amount using the original commission snapshot', async () => {
+    const order = await makeOrder();
+    await pay();
+    const outbox = new OutboxService(scoped);
+    const ledger = new SellerLedgerService(scoped,outbox,new FixtureSellerLedgerPolicy());
+    expect(await ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    await decisions().accept(order.sellerOrder,order.sellerUser,'accept');
+    const plans = shipments();
+    const prep = new SellerPreparationService(scoped,new OrderProjectionService(),outbox,plans);
+    await prep.start(order.sellerOrder,order.sellerUser,'start');
+    await prep.ready(order.sellerOrder,order.sellerUser,'ready');
+    const [shipment] = await scoped.query('SELECT id,warehouse_id FROM shipments WHERE seller_order_id=$1', [order.sellerOrder]);
+    const [item] = await scoped.query('SELECT id FROM order_items WHERE seller_order_id=$1', [order.sellerOrder]);
+    await plans.pickup(shipment.id);
+    const evidence = new FixtureDeliveryEvidence();
+    evidence.proofs.set('ledger-proof',{ shipmentId: shipment.id, reference: 'ledger-proof', kind: 'buyer_confirmation' });
+    await new ShipmentDeliveryService(scoped,new OrderProjectionService(),outbox,evidence,new FixtureCompletionClearance()).confirm(shipment.id,'ledger-proof');
+    const request = await new ReturnRequestService(scoped,outbox,new FixtureReturnPolicy()).open({ buyerId: order.buyer,
+      parentId: order.parent, shipmentId: shipment.id, key: 'open', reason: 'Return', items: [{ orderItemId: item.id, quantity: 1 }] });
+    const handling = new ReturnHandlingService(scoped,outbox,new ReturnRestockService());
+    await handling.receive(request.returnId,order.sellerUser,'receive',shipment.warehouse_id);
+    await handling.inspect(request.returnId,order.sellerUser,'inspect',[{ orderItemId: item.id, sellable: 0, unsellable: 1, rejected: 0, condition: 'Accepted' }]);
+    await new ReturnRefundService(scoped,outbox,new FixtureReturnRefundPolicy()).runBatch('test');
+    const refunds = new LateRefundService(scoped,outbox,new RefundRegistry(new FixtureRefundProvider()));
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    await refunds.runBatch('test',1);
+    class ExcessCommission extends FixtureSellerLedgerPolicy {
+      calculate(input: LedgerPolicyInput): LedgerQuote {
+        const quote = super.calculate(input);
+        const item = quote.components.find((c) => c.kind==='item')!;
+        item.commissionAmount = (BigInt(item.commissionAmount)+1n).toString();
+        item.sellerAmount = (BigInt(item.sellerAmount)-1n).toString();
+        return quote;
+      }
+    }
+    expect(await ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    const rows = await scoped.query('SELECT kind,source_amount,seller_amount,commission_amount,policy_version FROM seller_ledger_calculations WHERE seller_order_id=$1 ORDER BY created_at', [order.sellerOrder]);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ kind: 'refund_reversal', policy_version: rows[0].policy_version });
+    expect(BigInt(rows[1].source_amount)).toBeLessThan(BigInt(rows[0].source_amount));
+    const [seller] = await scoped.query('SELECT seller_profile_id FROM seller_orders WHERE id=$1', [order.sellerOrder]);
+    expect(await ledger.pendingBalance(seller.seller_profile_id)).toBe((BigInt(rows[0].seller_amount)-BigInt(rows[1].seller_amount)).toString());
+    const second = await new ReturnRequestService(scoped,outbox,new FixtureReturnPolicy()).open({ buyerId: order.buyer,
+      parentId: order.parent, shipmentId: shipment.id, key: 'open-second', reason: 'Return', items: [{ orderItemId: item.id, quantity: 1 }] });
+    await handling.receive(second.returnId,order.sellerUser,'receive-second',shipment.warehouse_id);
+    await handling.inspect(second.returnId,order.sellerUser,'inspect-second',[{ orderItemId: item.id, sellable: 0, unsellable: 1, rejected: 0, condition: 'Accepted' }]);
+    await new ReturnRefundService(scoped,outbox,new FixtureReturnRefundPolicy()).runBatch('test');
+    await refunds.runBatch('test',1);
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='refund.execute' AND status='ready'", [order.parent]));
+    await refunds.runBatch('test',1);
+    expect(await new SellerLedgerService(scoped,outbox,new ExcessCommission()).runBatch('test')).toEqual({ claimed: 1, errors: 1 });
+    await committed((m) => m.query("UPDATE outbox_events SET next_retry_at=clock_timestamp()-interval '1 second' WHERE aggregate_id=$1 AND event_type='seller.ledger_refund_required' AND status='ready'", [order.parent]));
+    expect(await ledger.runBatch('test')).toEqual({ claimed: 1, errors: 0 });
+    const [commission] = await scoped.query(`SELECT sum(commission_amount) FILTER (WHERE kind='earning') AS earned,
+      sum(commission_amount) FILTER (WHERE kind='refund_reversal') AS reversed FROM seller_ledger_calculations WHERE seller_order_id=$1`, [order.sellerOrder]);
+    expect(commission.reversed).toBe(commission.earned);
   });
 });

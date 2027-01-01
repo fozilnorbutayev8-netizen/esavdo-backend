@@ -74,6 +74,11 @@ export class PaymentWorkerStateService {
           await this.writeAttempt(m,attempt,'succeeded','confirmed',result.transactionId);
           await this.projection.activateAfterFullPayment(m,parent.id);
           await this.reservations.applyPrepared(m,prepared);
+          const allocations = await m.query('SELECT seller_order_id FROM payment_allocations WHERE payment_attempt_id=$1 ORDER BY seller_order_id',
+            [attemptId]) as Array<{ seller_order_id: string }>;
+          for (const allocation of allocations) await this.outbox.enqueue(m,{ eventType: 'seller.earning_required', aggregateType: 'parent_order',
+            aggregateId: parent.id, aggregateVersion: 1, idempotencyKey: 'seller:earning:' + allocation.seller_order_id,
+            payload: { referenceId: allocation.seller_order_id } });
           await this.completeClaim(m,parent.id);
           await this.outbox.finish(m,lease,{ status: 'processed' });
         });

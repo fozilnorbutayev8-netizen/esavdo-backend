@@ -37,6 +37,7 @@ type Allocation = { seller_order_id: string; seller_profile_id: string; total_am
   items_amount: string; snapshot_items: string; item_count: string };
 type RefundRow = {
   return_request_id: string | null;
+  reason: string;
   id: string; parent_order_id: string; amount: string; currency: string; payment_attempt_id: string;
   attempt_id: string; provider: string; provider_idempotency_key: string; provider_refund_id: string | null;
   attempt_status: string; provider_transaction_id: string | null; status: string;
@@ -216,6 +217,10 @@ export class LateRefundService {
         await m.query("UPDATE refund_attempts SET status='succeeded',provider_refund_id=$2,updated_at=clock_timestamp() WHERE id=$1",
           [row.attempt_id,verified.providerRefundId]);
         await m.query("UPDATE refunds SET status='succeeded',updated_at=clock_timestamp() WHERE id=$1", [row.id]);
+        if (['seller_rejected','seller_timeout','return'].includes(row.reason)) {
+          await this.outbox.enqueue(m,{ eventType: 'seller.ledger_refund_required', aggregateType: 'parent_order', aggregateId: row.parent_order_id,
+            aggregateVersion: 1, idempotencyKey: 'seller:ledger-refund:' + row.id, payload: { referenceId: row.id } });
+        }
         if (row.return_request_id) {
           await m.query("UPDATE return_requests SET status='resolved' WHERE id=$1 AND status='refund_pending'", [row.return_request_id]);
           await m.query("INSERT INTO return_refund_events (return_request_id,action) VALUES ($1,'succeeded') ON CONFLICT DO NOTHING", [row.return_request_id]);
