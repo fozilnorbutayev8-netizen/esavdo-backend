@@ -1,8 +1,28 @@
 # M11 payment sandbox preparation
 
-The provider is not yet selected. No live payment connection is enabled.
+Click, Payme and Uzum Bank are in the planned scope. No live payment connection
+is enabled, and no provider adapter is implemented yet.
 The existing worker accepts a provider adapter with initiation and lookup operations.
 The unit tests use a local fixture and make no external calls.
+
+## Multiple providers
+
+`PaymentProvidersModule.register` accepts named adapter tokens exported by
+imported Nest modules. The worker selects an adapter using the provider stored
+on the payment attempt. The default registration is empty. Adding an adapter
+does not automatically expose it to buyers or select it at checkout.
+
+The registry test uses three stand-in adapters. Each real integration still
+needs its own business flow and sandbox validation. Provider-initiated merchant
+flows may require additional lifecycle handling beyond the current worker's
+initiation and lookup interface. Do not treat the stand-ins as working payment
+connections.
+
+Official documentation for integration planning
+
+- [Click developer documentation](https://docs.click.uz/)
+- [Payme payment flow](https://docs.payme.uz/uz/api/payment-flow/)
+- [Uzum Bank partner documentation](https://developer.uzumbank.uz/uz/)
 
 ## Provider selection
 

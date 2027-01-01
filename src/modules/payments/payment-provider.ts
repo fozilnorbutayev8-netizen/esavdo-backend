@@ -25,6 +25,24 @@ export abstract class PaymentProviderRegistry {
   abstract get(provider: string): PaymentProviderAdapter | undefined;
 }
 
+/** Routes each recorded provider name to its own adapter. */
+export class NamedPaymentProviderRegistry extends PaymentProviderRegistry {
+  private readonly adapters = new Map<string, PaymentProviderAdapter>();
+
+  constructor(entries: ReadonlyArray<{ name: string; adapter: PaymentProviderAdapter }>) {
+    super();
+    for (const { name, adapter } of entries) {
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || this.adapters.has(name)) {
+        throw new Error('Invalid or duplicate payment provider name');
+      }
+      this.adapters.set(name, adapter);
+    }
+  }
+
+  get configured() { return this.adapters.size > 0; }
+  get(provider: string): PaymentProviderAdapter | undefined { return this.adapters.get(provider); }
+}
+
 @Injectable()
 export class UnconfiguredPaymentProviderRegistry extends PaymentProviderRegistry {
   get configured() { return false; }
